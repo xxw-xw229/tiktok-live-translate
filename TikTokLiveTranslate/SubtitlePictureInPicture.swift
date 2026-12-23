@@ -275,12 +275,15 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             forKey: "settings.subtitleWindowWidth") as? Double
         let savedHeight = UserDefaults.standard.object(
             forKey: "settings.subtitleWindowHeight") as? Double
-        windowWidth = min(max(savedWidth ?? Double(preset.frameSize.width), 480), 900)
-        windowHeight = min(max(savedHeight ?? Double(preset.frameSize.height), 240), 900)
-        isCustomWindowSize = UserDefaults.standard.bool(
+        let initialWidth = min(max(savedWidth ?? Double(preset.frameSize.width), 480), 900)
+        let initialHeight = min(max(savedHeight ?? Double(preset.frameSize.height), 240), 900)
+        let initialCustom = UserDefaults.standard.bool(
             forKey: "settings.subtitleWindowCustom")
-        appliedFrameSize = isCustomWindowSize
-            ? CGSize(width: windowWidth, height: windowHeight)
+        windowWidth = initialWidth
+        windowHeight = initialHeight
+        isCustomWindowSize = initialCustom
+        appliedFrameSize = initialCustom
+            ? CGSize(width: initialWidth, height: initialHeight)
             : preset.frameSize
         super.init()
         displayLayer.videoGravity = .resizeAspect
