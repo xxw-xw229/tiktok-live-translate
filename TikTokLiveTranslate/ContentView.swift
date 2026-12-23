@@ -766,6 +766,28 @@ struct ContentView: View {
     private var settingsRow: some View {
         VStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    settingLabel(
+                        "翻译速度",
+                        "同时管主播说的话和屏幕评论：往左慢一点、稳一点，往右快一点、跟得紧。中间是推荐位置，拖动立刻生效。"
+                    )
+                    Spacer()
+                    Text(engine.translationSpeedLabel)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                HStack(spacing: 10) {
+                    Text("慢 · 稳")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                    Slider(value: $engine.translationSpeed, in: 0...1)
+                    Text("快 · 跟得紧")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+            rowDivider
+            VStack(alignment: .leading, spacing: 10) {
                 settingLabel(
                     "字幕窗大小",
                     "四档快捷选，或下面两个滑杆自己调长宽高；飘在 TikTok 上还能双指捏合缩放，想多小就多小"

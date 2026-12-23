@@ -37,7 +37,16 @@ final class ScreenTextEngine: ObservableObject {
     /// 连续有帧但读不到字的次数，判断黑屏/无字用。
     private var emptyFrameStreak = 0
     /// 评论区稳定显示：新评论译好才整批替换，旧评论先留着；
-    /// 两批之间至少停 0.8 秒，期间只保留最新一批，防整区闪烁。
+    /// 两批间隔随设置「翻译速度」联动（与主播说话同一滑杆）：
+    /// 慢端约 1.56 秒（评论保留久一点再换批），默认 0.54 处
+    /// 0.8 秒（2.7 现行为），快端 0.15 秒（评论跟得紧）。
+    /// 期间只保留最新一批，防整区闪烁；拖动滑杆立刻生效。
+    private var linesPublishInterval: TimeInterval {
+        let speed = min(1, max(0,
+            UserDefaults.standard.object(forKey: "settings.translationSpeed")
+                as? Double ?? 0.54))
+        return 0.15 + 1.41 * (1 - speed)
+    }
     private var lastLinesPublishAt = Date.distantPast
     private var pendingLines: [String]?
     private var pendingLinesTask: Task<Void, Never>?
@@ -376,7 +385,7 @@ final class ScreenTextEngine: ObservableObject {
             return
         }
         let elapsed = Date().timeIntervalSince(lastLinesPublishAt)
-        if lines.isEmpty || elapsed >= 0.8 {
+        if lines.isEmpty || elapsed >= linesPublishInterval {
             pendingLines = nil
             pendingLinesTask?.cancel()
             pendingLinesTask = nil
@@ -387,8 +396,12 @@ final class ScreenTextEngine: ObservableObject {
         pendingLines = next
         guard pendingLinesTask == nil else { return }
         pendingLinesTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64((0.8 - elapsed) * 1_000_000_000))
+            // 分段等：拖快滑杆后间隔变短，立刻跟上，不等旧间隔。
+            while let self, !Task.isCancelled,
+                  Date().timeIntervalSince(self.lastLinesPublishAt)
+                      < self.linesPublishInterval {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
             guard let self, !Task.isCancelled else { return }
             self.pendingLinesTask = nil
             guard self.isEnabled, let pending = self.pendingLines else {

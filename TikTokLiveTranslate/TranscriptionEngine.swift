@@ -114,6 +114,42 @@ final class TranscriptionEngine: ObservableObject {
     /// 是否自动识别语言，默认开（全自动不用手动）。
     @Published private(set) var isAutoMode: Bool =
         UserDefaults.standard.object(forKey: "settings.autoLanguage") as? Bool ?? true
+    /// 翻译速度 0（慢·稳）~1（快·跟得紧），设置滑杆调节，持久保存。
+    /// 默认 0.54 对应 2.7 现行为：译文最短显示 0.55 秒、半句立刻送翻。
+    /// 往慢：译文保留更久（最长 1.2 秒）再换，半句等约 0.6 秒、
+    /// 句子更完整再送翻，更稳更准；往快：最短显示降到 0，
+    /// 下一句译文到了立刻换。任何速度都不中间清成空白，
+    /// 始终保留当前一句、下一句接上再换。拖动立刻生效。
+    @Published var translationSpeed: Double = min(1, max(0,
+        UserDefaults.standard.object(forKey: "settings.translationSpeed")
+            as? Double ?? 0.54)) {
+        didSet {
+            let clamped = min(1, max(0, translationSpeed))
+            if clamped != translationSpeed {
+                translationSpeed = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped,
+                                      forKey: "settings.translationSpeed")
+            // 拖到快端：攒着等送翻的半句立刻送出，不干等。
+            if translationSendDelaySeconds <= 0.05 {
+                flushPendingSendTranslation()
+            }
+        }
+    }
+    /// 当前速度档位中文，设置滑杆旁显示。
+    var translationSpeedLabel: String {
+        switch translationSpeed {
+        case ..<0.25: return "稳"
+        case ..<0.75: return "均衡"
+        default: return "快"
+        }
+    }
+    /// 半句送翻等待：慢端等句子更完整再翻（约 0.6 秒），
+    /// 默认位置及往快为 0，半句立刻送翻，保持现速度不降。
+    private var translationSendDelaySeconds: TimeInterval {
+        max(0, (0.54 - translationSpeed)) * 1.1
+    }
 
     /// 手动兜底语言：自动探不出时回退到它，手动模式直接用它。
     var sourceLanguage: SourceLanguage = .fallback {
@@ -147,10 +183,18 @@ final class TranscriptionEngine: ObservableObject {
     /// 当前屏幕上译文对应的原文。换新句时旧译文先留着，
     /// 新译文到了才替换，绝不先清成空白（2.6 真机闪烁主因）。
     private var displayedTranslationSource = ""
-    /// 译文最短显示时长：连续快说时新译文太密会一闪一闪，
-    /// 每句至少停 0.55 秒，期间只保留最新一句排队替换。
-    /// 翻译本身照常全速跑，不牺牲识别/翻译速度。
-    private let minTranslationDisplaySeconds: TimeInterval = 0.55
+    /// 译文最短显示时长，随翻译速度滑杆联动：慢端 1.2 秒
+    /// （保留久、稳），默认 0.54 处 0.55 秒（2.7 现行为），
+    /// 快端 0 秒（下一句到了立刻换）。期间只保留最新一句排队。
+    private var minTranslationDisplaySeconds: TimeInterval {
+        1.2 * (1 - translationSpeed)
+    }
+    /// 慢速时攒着等送翻的最新半句（只留最新，旧的丢弃，
+    /// 不取消任何在途翻译）。
+    private var pendingSendTranslation: (text: String,
+                                         language: SourceLanguage,
+                                         recordHistory: Bool)?
+    private var pendingSendTask: Task<Void, Never>?
     private var lastTranslationDisplayAt = Date.distantPast
     private var pendingDisplayTranslation: (source: String, translated: String)?
     private var pendingDisplayTask: Task<Void, Never>?
@@ -371,6 +415,9 @@ final class TranscriptionEngine: ObservableObject {
         pendingSamples = []
         queuedTranslate = nil
         translateInFlightSource = nil
+        pendingSendTranslation = nil
+        pendingSendTask?.cancel()
+        pendingSendTask = nil
         pendingDisplayTranslation = nil
         pendingDisplayTask?.cancel()
         pendingDisplayTask = nil
@@ -1184,6 +1231,9 @@ final class TranscriptionEngine: ObservableObject {
             pendingDisplayTranslation = nil
             pendingDisplayTask?.cancel()
             pendingDisplayTask = nil
+            pendingSendTranslation = nil
+            pendingSendTask?.cancel()
+            pendingSendTask = nil
             queuedTranslate = nil
             // 在途翻译不取消（取消会毒化 session），回来后因
             // 原文已清空会被判过期丢弃，不盖「正在听…」。
@@ -1206,6 +1256,7 @@ final class TranscriptionEngine: ObservableObject {
               translatedText.isEmpty || displayedTranslationSource != originalText,
               translateInFlightSource == nil, queuedTranslate == nil,
               pendingDisplayTranslation == nil,
+              pendingSendTranslation == nil,
               Date().timeIntervalSince(lastTranslateAttemptAt) >= 0.5
         else { return }
         requestTranslation(originalText, isFinal: false,
@@ -1370,14 +1421,45 @@ final class TranscriptionEngine: ObservableObject {
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
             : "识别中（已出字）"
-        // 半句立刻送翻：单飞队列保证同一时刻只翻一句，
-        // 在途期间来的新半句只留最新一句排队，完成立刻接着翻。
-        // 不节流、不取消——取消在途翻译正是中文不落地的根因。
+        // 半句送翻节奏随翻译速度：默认/快端立刻送翻；
+        // 慢端等句子更完整再翻（只留最新半句，定稿立刻送）。
+        // 单飞队列保证同一时刻只翻一句，绝不取消在途翻译——
+        // 取消在途翻译正是中文不落地的根因。
         if sentence == displayedTranslationSource, !translatedText.isEmpty {
             return
         }
-        requestTranslation(sentence, isFinal: isFinal,
-                           language: language, recordHistory: recordHistory)
+        let delay = translationSendDelaySeconds
+        if isFinal || delay <= 0.05 {
+            pendingSendTranslation = nil
+            pendingSendTask?.cancel()
+            pendingSendTask = nil
+            requestTranslation(sentence, isFinal: isFinal,
+                               language: language,
+                               recordHistory: recordHistory)
+            return
+        }
+        pendingSendTranslation = (sentence, language, recordHistory)
+        pendingSendTask?.cancel()
+        pendingSendTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingSendTask = nil
+            self.flushPendingSendTranslation()
+        }
+    }
+
+    /// 把慢速时攒着的最新半句送翻（到点或拖到快端时调用）。
+    private func flushPendingSendTranslation() {
+        guard let pending = pendingSendTranslation else { return }
+        pendingSendTranslation = nil
+        pendingSendTask?.cancel()
+        pendingSendTask = nil
+        guard isRunning, !isMusicShielded,
+              pending.text == originalText else { return }
+        requestTranslation(pending.text, isFinal: false,
+                           language: pending.language,
+                           recordHistory: pending.recordHistory)
     }
 
     /// 译文上屏稳定器：当前译文还没显示满最短时长时，
