@@ -151,6 +151,9 @@ struct ContentView: View {
                 }
             } else {
                 autoOpenedThisBroadcast = false
+                // 共享被系统停掉/断开：小窗自动关闭，不留空窗飘着。
+                // 之后重新开始共享会走上面的分支，小窗自动再飘出。
+                pip.stop()
             }
         }
     }
@@ -585,6 +588,9 @@ struct ContentView: View {
                     engine.start()
                     screenEngine.start()
                     pip.update(original: "", translated: "正在听…")
+                    // 重新开翻译小窗自动打开（停过再开也要飘，
+                    // 不只第一次共享时飘）。
+                    pip.start()
                 } label: {
                     smallButtonLabel("重新开始")
                 }

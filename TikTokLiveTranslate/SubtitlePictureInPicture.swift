@@ -94,6 +94,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 是否有一次启动请求还没成功（失败后靠它继续重试，
     /// 不再靠 stateText 前缀判断——delegate 失败回调会覆盖 stateText）。
     private var pendingStart = false
+    /// 这次关闭是我们主动停的（停止翻译/共享断开），
+    /// delegate 回调时不要误报「被 TikTok 小窗顶掉」。
+    private var expectedStop = false
     private var retryTask: Task<Void, Never>?
     private var possibleObservation: NSKeyValueObservation?
     /// 最近一次启动失败的错误原文（domain+code），诊断行显示。
@@ -253,6 +256,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             return
         }
         pendingStart = true
+        expectedStop = false
         startRetryCount = 0
         lastStartError = ""
         startHeartbeat()
@@ -309,8 +313,12 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         }
     }
 
+    /// 关闭字幕窗：停止翻译、共享断开时自动调用，
+    /// 小窗立刻消失，不留空窗。启动重试/心跳一并停掉，
+    /// 免得关了又被重试链重新飘出来。
     func stop() {
         pendingStart = false
+        expectedStop = true
         retryTask?.cancel()
         retryTask = nil
         trailingEnqueueTask?.cancel()
@@ -318,9 +326,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pipController?.stopPictureInPicture()
-        if !isActive {
-            stateText = "字幕窗未启动"
-        }
+        stateText = "字幕窗已关闭"
     }
 
     private func activateAudioSession() {
@@ -522,10 +528,14 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController
     ) {
         Task { @MainActor in
-            // 被 TikTok 小窗顶掉或手动关掉都要明示，给一键恢复入口。
+            // 被 TikTok 小窗顶掉或手动关掉都要明示，给一键恢复入口；
+            // 我们主动停的（停止翻译/共享断开）只报已关闭，不误报。
             let wasActive = self.isActive
             self.isActive = false
-            if wasActive {
+            if self.expectedStop {
+                self.expectedStop = false
+                self.stateText = "字幕窗已关闭"
+            } else if wasActive {
                 self.stateText = "字幕窗被关了（可能被 TikTok 小窗顶掉），点「飘出字幕窗」恢复"
             }
             self.refreshFrameDiagnostic()
