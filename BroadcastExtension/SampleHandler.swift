@@ -63,7 +63,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func startHeartbeatTimer() {
         stopHeartbeatTimer()
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.schedule(deadline: .now(), repeating: 2)
         timer.setEventHandler { [weak self] in
             self?.writeHeartbeat()
         }
@@ -84,6 +84,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             forKey: SharedConfig.broadcastHeartbeatKey
         )
         defaults?.synchronize()
+        // 文件心跳给主 App 优先读，绕开跨进程 UserDefaults 缓存；
+        // 再发 Darwin 通知，主 App 立刻刷新，不等下一轮轮询。
+        SharedConfig.writeBroadcastHeartbeat(running: true)
+        postDarwinNotification(SharedConfig.broadcastStateNotification)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
@@ -248,6 +252,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         defaults?.set(running, forKey: SharedConfig.broadcastRunningKey)
         defaults?.set(Date().timeIntervalSince1970, forKey: SharedConfig.broadcastHeartbeatKey)
         defaults?.synchronize()
+        SharedConfig.writeBroadcastHeartbeat(running: running)
         postDarwinNotification(SharedConfig.broadcastStateNotification)
     }
 
