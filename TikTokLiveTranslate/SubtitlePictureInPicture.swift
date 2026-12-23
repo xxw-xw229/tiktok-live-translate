@@ -92,7 +92,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         bilingual = UserDefaults.standard.object(forKey: "settings.bilingual") as? Bool ?? true
         super.init()
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 1).cgColor
+        displayLayer.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1).cgColor
         // 必须给 displayLayer 一个 timebase，画中画才认它在“播放”。
         // 时间戳和 timebase 都以主机时钟为准，两边必须对齐，
         // 否则帧会被当成过期/未来帧丢掉，窗就飘不出来。
@@ -477,30 +477,68 @@ enum SubtitleRenderer {
         UIGraphicsPushContext(context)
         defer { UIGraphicsPopContext() }
 
-        // 背景：半透明深色，飘在 TikTok 上不刺眼。
-        UIColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 0.92).setFill()
-        UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+        // 背景：深灰层次渐变（不是纯黑），飘在 TikTok 上不刺眼；
+        // 顶部一条极细高光，像一块高级玻璃屏。
+        let bgColors = [
+            UIColor(red: 0.085, green: 0.10, blue: 0.14, alpha: 0.95).cgColor,
+            UIColor(red: 0.04, green: 0.05, blue: 0.075, alpha: 0.95).cgColor,
+        ] as CFArray
+        if let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: bgColors,
+            locations: [0, 1]
+        ) {
+            context.drawLinearGradient(
+                gradient,
+                start: .zero,
+                end: CGPoint(x: 0, y: size.height),
+                options: []
+            )
+        } else {
+            UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 0.95).setFill()
+            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+        }
+        UIColor(white: 1, alpha: 0.14).setFill()
+        UIBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: 1.5)).fill()
 
-        let padding: CGFloat = 28
+        let padding: CGFloat = 32
         let textWidth = size.width - padding * 2
 
-        // 左上语言标签，如「英文→中文」。
+        // 左上语言标签胶囊，如「英文→中文」。
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 22, weight: .medium),
-            .foregroundColor: UIColor(white: 0.65, alpha: 1),
+            .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
+            .foregroundColor: UIColor(white: 0.82, alpha: 1),
         ]
+        let labelSize = (languageLabel as NSString).size(withAttributes: labelAttrs)
+        let pillRect = CGRect(
+            x: padding, y: 18,
+            width: labelSize.width + 28, height: labelSize.height + 12
+        )
+        UIColor(white: 1, alpha: 0.09).setFill()
+        UIBezierPath(
+            roundedRect: pillRect,
+            cornerRadius: pillRect.height / 2
+        ).fill()
+        UIColor(white: 1, alpha: 0.14).setStroke()
+        let pillStroke = UIBezierPath(
+            roundedRect: pillRect.insetBy(dx: 0.75, dy: 0.75),
+            cornerRadius: pillRect.height / 2
+        )
+        pillStroke.lineWidth = 1.5
+        pillStroke.stroke()
         (languageLabel as NSString).draw(
-            at: CGPoint(x: padding, y: 16),
+            at: CGPoint(x: padding + 14, y: 24),
             withAttributes: labelAttrs
         )
 
         let hasScreen = !screenLines.isEmpty
         // 有屏幕文字时上区压缩，给下区留约 100 高；没有时和原来一样。
-        let translatedHeight: CGFloat = hasScreen ? 118 : 190
+        let translatedHeight: CGFloat = hasScreen ? 108 : 190
 
         // 中文译文：大字，最多 3 行（有屏幕区时最多 2 行）。
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
+        translatedStyle.lineSpacing = 6
         translatedStyle.lineBreakMode = .byTruncatingTail
         let translatedAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: fontSize.translatedPointSize, weight: .semibold),
@@ -508,7 +546,7 @@ enum SubtitleRenderer {
             .paragraphStyle: translatedStyle,
         ]
         let translatedRect = CGRect(
-            x: padding, y: 52, width: textWidth, height: translatedHeight
+            x: padding, y: 60, width: textWidth, height: translatedHeight
         )
         (translated as NSString).draw(
             with: translatedRect,
@@ -521,10 +559,11 @@ enum SubtitleRenderer {
         if !original.isEmpty {
             let originalStyle = NSMutableParagraphStyle()
             originalStyle.alignment = .center
+            originalStyle.lineSpacing = 4
             originalStyle.lineBreakMode = .byTruncatingTail
             let originalAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: hasScreen ? 23 : 26),
-                .foregroundColor: UIColor(white: 0.75, alpha: 1),
+                .foregroundColor: UIColor(white: 0.60, alpha: 1),
                 .paragraphStyle: originalStyle,
             ]
             let originalRect = CGRect(
@@ -545,13 +584,13 @@ enum SubtitleRenderer {
         // 和声音字幕分开不混。最新在最上面，最多 3 条。
         if hasScreen {
             let dividerY: CGFloat = 240
-            UIColor(white: 1, alpha: 0.22).setFill()
+            UIColor(white: 1, alpha: 0.13).setFill()
             UIBezierPath(
-                rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1.5)
+                rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1)
             ).fill()
             let tagAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
-                .foregroundColor: UIColor(red: 0.45, green: 0.8, blue: 1, alpha: 1),
+                .foregroundColor: UIColor(red: 0.45, green: 0.72, blue: 0.98, alpha: 1),
             ]
             ("屏幕" as NSString).draw(
                 at: CGPoint(x: padding, y: dividerY + 8),
@@ -559,10 +598,11 @@ enum SubtitleRenderer {
             )
             let screenStyle = NSMutableParagraphStyle()
             screenStyle.alignment = .left
+            screenStyle.lineSpacing = 5
             screenStyle.lineBreakMode = .byTruncatingTail
             let screenAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 24),
-                .foregroundColor: UIColor(white: 0.92, alpha: 1),
+                .foregroundColor: UIColor(white: 0.90, alpha: 1),
                 .paragraphStyle: screenStyle,
             ]
             let screenText = screenLines.prefix(3).joined(separator: "\n")
