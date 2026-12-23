@@ -104,6 +104,11 @@ struct ContentView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSettings) {
                 settingsSheet
+                    .onAppear {
+                        // 进设置才刷新一次朗读声音缓存，
+                        // 平时渲染绝不枚举系统语音。
+                        engine.refreshNarrationVoiceDescription()
+                    }
             }
         }
         .preferredColorScheme(.dark)
@@ -778,7 +783,9 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
                 ScrollView {
-                    VStack(spacing: 28) {
+                    // 懒加载：设置内容长，滑动时只建可见行，
+                    // 不整页逐帧重排（卡顿重影修复）。
+                    LazyVStack(spacing: 28) {
                         step1Language
                         VStack(alignment: .leading, spacing: 14) {
                             sectionHeading("字幕与屏幕")
@@ -1075,7 +1082,9 @@ struct ContentView: View {
     // MARK: - 一键检查：逐项打勾，卡哪显示哪（第二层）
 
     private struct CheckItem: Identifiable {
-        let id = UUID()
+        // 稳定 id 用标题：旧版每次渲染新 UUID，
+        // ForEach 把整卡当新行重建，滑动时逐帧重排。
+        var id: String { title }
         let title: String
         let ok: Bool
         let hint: String
@@ -1349,6 +1358,11 @@ struct PiPSourceView: UIViewRepresentable {
 struct BroadcastPickerView: UIViewRepresentable {
     let preferredExtension: String
 
+    final class Coordinator {
+        var lastStretchedBounds: CGRect = .zero
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
         let picker = RPSystemBroadcastPickerView(
             frame: CGRect(x: 0, y: 0, width: 320, height: 104)
@@ -1364,6 +1378,12 @@ struct BroadcastPickerView: UIViewRepresentable {
 
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
         uiView.preferredExtension = preferredExtension
+        // 旧版每次界面重渲染都异步遍历子视图撑按钮，
+        // 高频重渲染时主线程被反复占。只在尺寸真变时撑。
+        guard context.coordinator.lastStretchedBounds != uiView.bounds else {
+            return
+        }
+        context.coordinator.lastStretchedBounds = uiView.bounds
         stretchInnerButton(of: uiView)
     }
 

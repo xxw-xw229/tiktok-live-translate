@@ -20,6 +20,11 @@ final class ScreenTextEngine: ObservableObject {
     @Published private(set) var lines: [String] = []
     /// 状态一句话：未开启/等共享画面/已识别 x 行/黑屏读不到/发热降帧。
     @Published private(set) var statusText: String = "屏幕文字：等共享画面"
+    /// 同值不赋值：@Published 同值赋值也触发整界面重渲染，
+    /// 轮询每 0.25 秒重复写同一句状态是设置卡顿帮凶。
+    private func setStatus(_ next: String) {
+        if next != statusText { statusText = next }
+    }
     /// 最近一帧识别到的有效行数，诊断用。
     @Published private(set) var lastLineCount: Int = 0
     /// 开关，默认开（全自动不用手动），记住选择并同步给扩展。
@@ -70,9 +75,9 @@ final class ScreenTextEngine: ObservableObject {
             pendingLinesTask?.cancel()
             pendingLinesTask = nil
             lines = []
-            statusText = "屏幕文字：已关闭"
+            setStatus("屏幕文字：已关闭")
         } else if isRunning {
-            statusText = "屏幕文字：等共享画面"
+            setStatus("屏幕文字：等共享画面")
         }
     }
 
@@ -107,9 +112,9 @@ final class ScreenTextEngine: ObservableObject {
             minGap = 0.45
         case .serious:
             minGap = 3
-            statusText = "屏幕文字：手机发热，已降帧（声音字幕不受影响）"
+            setStatus("屏幕文字：手机发热，已降帧（声音字幕不受影响）")
         case .critical:
-            statusText = "屏幕文字：手机过热，暂停读屏（声音字幕不受影响）"
+            setStatus("屏幕文字：手机过热，暂停读屏（声音字幕不受影响）")
             return
         @unknown default:
             minGap = 0.45
@@ -122,7 +127,7 @@ final class ScreenTextEngine: ObservableObject {
         guard frameAt > lastFrameAt else {
             if frameAt == 0 || Date().timeIntervalSince1970 - frameAt > 5 {
                 if emptyFrameStreak == 0 {
-                    statusText = "屏幕文字：等共享画面（点开始共享后自动读评论）"
+                    setStatus("屏幕文字：等共享画面（点开始共享后自动读评论）")
                 }
             }
             return
@@ -318,16 +323,18 @@ final class ScreenTextEngine: ObservableObject {
     // MARK: - 去重 + 翻译（批内并行，声音字幕仍是主线）
 
     private func handleRecognizedLines(_ recognized: [String]) {
-        lastLineCount = recognized.count
+        if recognized.count != lastLineCount {
+            lastLineCount = recognized.count
+        }
         if recognized.isEmpty {
             emptyFrameStreak += 1
             if emptyFrameStreak >= 10 {
-                statusText = "屏幕文字：读不到字（受保护视频可能是黑屏，或画面上没字）"
+                setStatus("屏幕文字：读不到字（受保护视频可能是黑屏，或画面上没字）")
             }
             return
         }
         emptyFrameStreak = 0
-        statusText = "屏幕文字：已识别 \(recognized.count) 行"
+        setStatus("屏幕文字：已识别 \(recognized.count) 行")
 
         pruneSeen()
         let now = Date()
@@ -437,7 +444,7 @@ final class ScreenTextEngine: ObservableObject {
             return response.targetText
         } catch {
             // 语言包没就绪先显示原文，不白屏。
-            statusText = "屏幕文字：翻译语言包没就绪，先显示原文"
+            setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
             return line
         }
     }

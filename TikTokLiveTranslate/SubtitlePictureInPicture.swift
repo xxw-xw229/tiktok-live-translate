@@ -149,12 +149,24 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
                 backgroundOpacity = clamped
                 return
             }
-            UserDefaults.standard.set(clamped,
-                                      forKey: "settings.subtitleBackgroundOpacity")
+            // 拖滑杆每帧写盘+强制渲染整帧会卡：写盘防抖，
+            // 渲染走 20 帧/秒限频+尾帧，停手画面必达最新透明度。
+            scheduleOpacityPersist(clamped)
             displayLayer.backgroundColor = UIColor.clear.cgColor
-            enqueueFrame(force: true)
+            enqueueFrame()
         }
     }
+    private var opacityPersistTask: Task<Void, Never>?
+    private func scheduleOpacityPersist(_ value: Double) {
+        opacityPersistTask?.cancel()
+        opacityPersistTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            UserDefaults.standard.set(
+                value, forKey: "settings.subtitleBackgroundOpacity")
+        }
+    }
+
     /// 评论显示条数 1/2/3，默认 2。改完立刻按新条数显示；
     /// 评论引擎保留最多 3 条，调大时已有第三条能马上出来。
     @Published var commentLineLimit: Int {
@@ -257,9 +269,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         if windowWidth != clampedWidth { windowWidth = clampedWidth }
         if windowHeight != clampedHeight { windowHeight = clampedHeight }
         if !isCustomWindowSize { isCustomWindowSize = true }
-        UserDefaults.standard.set(true, forKey: "settings.subtitleWindowCustom")
-        UserDefaults.standard.set(clampedWidth, forKey: "settings.subtitleWindowWidth")
-        UserDefaults.standard.set(clampedHeight, forKey: "settings.subtitleWindowHeight")
+        // 拖宽高滑杆每帧写 3 次 UserDefaults 会卡：
+        // 数值/预览立刻更新，写盘合并到停手防抖时一次写完。
         scheduleCustomWindowApply()
     }
 
@@ -270,6 +281,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self, !Task.isCancelled else { return }
             self.customApplyTask = nil
+            UserDefaults.standard.set(true, forKey: "settings.subtitleWindowCustom")
+            UserDefaults.standard.set(self.windowWidth,
+                                      forKey: "settings.subtitleWindowWidth")
+            UserDefaults.standard.set(self.windowHeight,
+                                      forKey: "settings.subtitleWindowHeight")
             self.applyWindowSize()
         }
     }
@@ -720,7 +736,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         } else {
             lastText = "无"
         }
-        frameDiagnosticText = "字幕窗帧：已喂 \(enqueuedFrameCount) 帧 · 最后一帧 \(lastText) · 显示层\(statusText) · 丢帧 \(droppedFrameCount) · 窗渲染尺寸 \(renderSizeText)"
+        let next = "字幕窗帧：已喂 \(enqueuedFrameCount) 帧 · 最后一帧 \(lastText) · 显示层\(statusText) · 丢帧 \(droppedFrameCount) · 窗渲染尺寸 \(renderSizeText)"
+        // 同值不赋值，防心跳每 0.5 秒触发整界面重渲染。
+        if next != frameDiagnosticText { frameDiagnosticText = next }
     }
 
     /// 喂一帧字幕画面。force=true 时无视限频（心跳、启动、设置变更）；
