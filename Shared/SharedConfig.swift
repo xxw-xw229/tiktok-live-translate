@@ -200,6 +200,31 @@ enum SharedConfig {
         sharedContainerURL?.appendingPathComponent(audioRingFileName)
     }
 
+    /// 共享心跳文件：扩展每 2 秒原子写「运行标记 + 时间戳」。
+    /// 跨进程 UserDefaults 有缓存、主 App 可能长时间读到旧值
+    /// （真机：共享已开始却显示还没开始），文件没有这层缓存，
+    /// 主 App 优先读文件、UserDefaults 只作兜底。
+    static let broadcastHeartbeatFileName = "broadcast-heartbeat.txt"
+
+    static var broadcastHeartbeatURL: URL? {
+        sharedContainerURL?.appendingPathComponent(broadcastHeartbeatFileName)
+    }
+
+    static func writeBroadcastHeartbeat(running: Bool) {
+        guard let url = broadcastHeartbeatURL else { return }
+        let text = "\(running ? 1 : 0) \(Date().timeIntervalSince1970)"
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func readBroadcastHeartbeat() -> (running: Bool, timestamp: Double)? {
+        guard let url = broadcastHeartbeatURL,
+              let text = try? String(contentsOf: url, encoding: .utf8)
+        else { return nil }
+        let parts = text.split(separator: " ")
+        guard parts.count == 2, let timestamp = Double(parts[1]) else { return nil }
+        return (parts[0] == "1", timestamp)
+    }
+
     /// 诊断一行：组名 + 来源 + 容器是否拿到。真机出问题时先看这行。
     static var diagnosticText: String {
         let container = sharedContainerURL == nil ? "容器拿不到" : "容器正常"
