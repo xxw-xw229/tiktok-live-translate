@@ -38,7 +38,8 @@ jobs:
           set -o pipefail
           xcodebuild build \
             -project TikTokLiveTranslate.xcodeproj \
-            -target TikTokLiveTranslate \
+            -scheme TikTokLiveTranslate \
+            -destination 'generic/platform=iOS' \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
