@@ -22,26 +22,60 @@ final class SampleHandler: RPBroadcastSampleHandler {
         channels: 1,
         interleaved: true
     )
-    private var lastHeartbeat = Date.distantPast
+    private var lastLevelWrite = Date.distantPast
+    /// 独立心跳定时器：主播不说话、没有音频帧时也要证明扩展还活着。
+    /// 原来心跳只挂在音频帧上，静音久了主 App 会误判扩展死了。
+    private var heartbeatTimer: DispatchSourceTimer?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ring = AudioRingBuffer()
         setBroadcastRunning(true)
+        startHeartbeatTimer()
     }
 
     override func broadcastPaused() {
+        stopHeartbeatTimer()
         setBroadcastRunning(false)
     }
 
     override func broadcastResumed() {
         setBroadcastRunning(true)
+        startHeartbeatTimer()
     }
 
     override func broadcastFinished() {
+        stopHeartbeatTimer()
         setBroadcastRunning(false)
         ring = nil
         converter = nil
         converterInputFormat = nil
+    }
+
+    /// 每 2 秒写一次心跳，独立于音频帧。
+    private func startHeartbeatTimer() {
+        stopHeartbeatTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            self?.writeHeartbeat()
+        }
+        timer.resume()
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeatTimer() {
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+    }
+
+    private func writeHeartbeat() {
+        let defaults = SharedConfig.sharedDefaults
+        defaults?.set(true, forKey: SharedConfig.broadcastRunningKey)
+        defaults?.set(
+            Date().timeIntervalSince1970,
+            forKey: SharedConfig.broadcastHeartbeatKey
+        )
+        defaults?.synchronize()
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
@@ -64,7 +98,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let count = Int(output.frameLength)
         guard count > 0 else { return }
         ring.write(UnsafeBufferPointer(start: channel, count: count))
-        heartbeatIfNeeded()
+        writeLevelIfNeeded(channel: channel, count: count)
     }
 
     // MARK: - CMSampleBuffer -> AVAudioPCMBuffer
@@ -127,18 +161,28 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let defaults = SharedConfig.sharedDefaults
         defaults?.set(running, forKey: SharedConfig.broadcastRunningKey)
         defaults?.set(Date().timeIntervalSince1970, forKey: SharedConfig.broadcastHeartbeatKey)
+        defaults?.synchronize()
         postDarwinNotification(SharedConfig.broadcastStateNotification)
     }
 
-    /// 每 2 秒写一次心跳，主 App 靠它判断扩展是不是还活着。
-    private func heartbeatIfNeeded() {
+    /// 每秒把音频电平写给主 App 做诊断：扩展到底听没听到声音，
+    /// 和主 App 读没读到分开看，一眼定位断在哪一段。
+    private func writeLevelIfNeeded(channel: UnsafePointer<Int16>, count: Int) {
         let now = Date()
-        guard now.timeIntervalSince(lastHeartbeat) >= 2 else { return }
-        lastHeartbeat = now
-        SharedConfig.sharedDefaults?.set(
-            now.timeIntervalSince1970,
-            forKey: SharedConfig.broadcastHeartbeatKey
-        )
+        guard now.timeIntervalSince(lastLevelWrite) >= 1 else { return }
+        lastLevelWrite = now
+        var sum = 0.0
+        for index in 0..<count {
+            let value = Double(channel[index]) / 32768.0
+            sum += value * value
+        }
+        let level = min(1.0, (sum / Double(count)).squareRoot() * 3)
+        let defaults = SharedConfig.sharedDefaults
+        defaults?.set(level, forKey: SharedConfig.broadcastLevelKey)
+        if level > 0.01 {
+            defaults?.set(now.timeIntervalSince1970, forKey: SharedConfig.broadcastAudioAtKey)
+        }
+        defaults?.synchronize()
     }
 
     private func postDarwinNotification(_ name: String) {
