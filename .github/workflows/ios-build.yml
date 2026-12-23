@@ -1,0 +1,77 @@
+# 免费云编译：用 GitHub Actions 的 macOS 构建机编译验证 + 打包未签名 ipa。
+# 注意：这里产出的是「未签名」包，不能直接装到 iPhone。
+# 装机仍需签名：免费 Apple ID 个人签名（7 天过期）或付费开发者账号。
+# 用法：把整个工程推到 GitHub 仓库，在 Actions 页手动点 Run workflow，
+# 跑完在该次运行页面底部下载 TikTokLiveTranslate-unsigned-ipa 这个 artifact。
+name: iOS unsigned build
+
+"on":
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.swift"
+      - "**.pbxproj"
+      - "**.plist"
+      - "**.entitlements"
+      - ".github/workflows/ios-build.yml"
+
+jobs:
+  build:
+    # 需要 Xcode 26 / iOS 26 SDK，所以用 macos-26 构建机。
+    # 若该镜像在你的账号下不可用，改成 macos-latest 并确认其 Xcode >= 26。
+    runs-on: macos-26
+    steps:
+      - name: 拉代码
+        uses: actions/checkout@v4
+
+      - name: 选最新版 Xcode 并打印版本
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "使用 $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 不签名编译（主 App，含内嵌 Broadcast 扩展）
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project TikTokLiveTranslate.xcodeproj \
+            -target TikTokLiveTranslate \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            | tee build.log
+
+      - name: 打包未签名 ipa
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/TikTokLiveTranslate.app"
+          test -d "$APP_PATH"
+          ls -la "$APP_PATH"
+          # 确认 Broadcast 扩展已内嵌
+          ls -la "$APP_PATH/PlugIns" || echo "警告：未找到 PlugIns 目录，扩展可能没内嵌"
+          rm -rf Payload TikTokLiveTranslate-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr TikTokLiveTranslate-unsigned.ipa Payload
+          ls -lh TikTokLiveTranslate-unsigned.ipa
+
+      - name: 上传未签名 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: TikTokLiveTranslate-unsigned-ipa
+          path: TikTokLiveTranslate-unsigned.ipa
+          if-no-files-found: error
+
+      - name: 编译失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
