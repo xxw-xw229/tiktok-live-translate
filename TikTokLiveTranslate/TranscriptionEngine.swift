@@ -428,6 +428,10 @@ final class TranscriptionEngine: ObservableObject {
             request.shouldReportPartialResults = true
             // 直播是连续说话，用听写模式而不是短句搜索模式。
             request.taskHint = .dictation
+            // 自动加标点：帮识别断句，半句送翻译时语义更完整、译文更准。
+            request.addsPunctuation = true
+            // 直播常用词提示：主播高频说的关注/礼物/欢迎等词更容易识别对。
+            request.contextualStrings = Self.contextualStrings(for: language)
             // 默认不强制本机（见 useOnDeviceRecognition 说明），
             // 让系统自己选本机或云端。
             if useOnDeviceRecognition, recognizer.supportsOnDeviceRecognition {
@@ -468,6 +472,54 @@ final class TranscriptionEngine: ObservableObject {
                     lane.request?.append(buffer)
                 }
             }
+        }
+    }
+
+    /// 各语言直播常用词（每语言控制在约 30 个以内，符合 contextualStrings 限制）。
+    private static func contextualStrings(for language: SourceLanguage) -> [String] {
+        switch language.id {
+        case "en-US":
+            return ["TikTok", "live stream", "follow me", "thank you guys",
+                    "welcome in", "let's go", "gift", "rose", "galaxy", "lion",
+                    "tap the screen", "share the live", "comment", "subscribe",
+                    "shout out", "love you guys", "good morning", "good night",
+                    "what's up", "come on", "amazing", "beautiful", "battle",
+                    "moderator"]
+        case "ja-JP":
+            return ["TikTok", "ライブ配信", "フォロー", "ありがとう",
+                    "いらっしゃい", "ギフト", "バラ", "コメント", "シェア",
+                    "いいね", "すごい", "かわいい", "おはよう", "こんばんは",
+                    "みんな", "よろしく", "頑張って", "大好き", "バトル"]
+        case "ko-KR":
+            return ["틱톡", "라이브", "팔로우", "감사합니다", "환영합니다",
+                    "선물", "장미", "댓글", "공유", "좋아요", "대박", "예뻐요",
+                    "안녕하세요", "여러분", "사랑해요", "화이팅", "배틀",
+                    "들어오세요"]
+        case "es-ES":
+            return ["TikTok", "en vivo", "sígueme", "gracias chicos",
+                    "bienvenidos", "regalo", "rosa", "comenta", "comparte",
+                    "me gusta", "vamos", "increíble", "hermosa",
+                    "buenas noches", "batalla", "únete"]
+        case "th-TH":
+            return ["TikTok", "ไลฟ์สด", "ติดตาม", "ขอบคุณค่ะ",
+                    "ยินดีต้อนรับ", "ของขวัญ", "กุหลาบ", "คอมเมนต์", "แชร์",
+                    "กดไลค์", "สวัสดีค่ะ", "ทุกคน", "รักนะ", "สู้ๆ"]
+        case "vi-VN":
+            return ["TikTok", "livestream", "theo dõi", "cảm ơn mọi người",
+                    "chào mừng", "quà tặng", "hoa hồng", "bình luận",
+                    "chia sẻ", "thả tim", "xin chào", "mọi người ơi",
+                    "yêu mọi người", "cố lên"]
+        case "fr-FR":
+            return ["TikTok", "en direct", "suivez-moi", "merci à tous",
+                    "bienvenue", "cadeau", "rose", "commentez", "partagez",
+                    "j'aime", "allons-y", "incroyable", "bonsoir", "bataille"]
+        case "de-DE":
+            return ["TikTok", "Livestream", "folgt mir", "danke Leute",
+                    "willkommen", "Geschenk", "Rose", "kommentiert", "teilt",
+                    "gefällt mir", "los geht's", "unglaublich", "guten Abend",
+                    "Battle"]
+        default:
+            return ["TikTok"]
         }
     }
 
