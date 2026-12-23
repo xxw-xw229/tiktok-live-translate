@@ -165,6 +165,24 @@ enum SharedConfig {
     static let broadcastLevelKey = "broadcast.level"
     static let broadcastAudioAtKey = "broadcast.audioAt"
     static let sourceLanguageKey = "settings.sourceLanguage"
+    /// 屏幕文字翻译开关（默认开）：主 App 写，扩展读，关了扩展就不抽帧省电。
+    /// 键不存在时按开处理（小谢要求全自动不用手动，不要默认关）。
+    static let screenTextEnabledKey = "settings.screenTextEnabled"
+    /// 扩展最近一帧屏幕画面的写入时间（timeIntervalSince1970），主 App 轮询。
+    static let screenFrameAtKey = "screen.frameAt"
+
+    /// 扩展抽的屏幕帧文件名：降分辨率压缩 JPEG，原子写，主 App 读来做 OCR。
+    /// 画面只在本机流转识别，不存档、不上传，下一帧直接覆盖。
+    static let screenFrameFileName = "screen-frame.jpg"
+
+    static var screenFrameURL: URL? {
+        sharedContainerURL?.appendingPathComponent(screenFrameFileName)
+    }
+
+    /// 屏幕文字翻译是否开启：没设置过默认开。
+    static var screenTextEnabled: Bool {
+        sharedDefaults?.object(forKey: screenTextEnabledKey) as? Bool ?? true
+    }
 
     /// Darwin 通知名：扩展写了新状态后发这个通知，主 App 收到就刷新。
     static let subtitleChangedNotification = "com.xiaoxie.tiktoklivetranslate.subtitleChanged"
@@ -189,7 +207,7 @@ enum SharedConfig {
     }
 }
 
-/// 支持识别的源语言。主播说什么语言，就在主 App 里选什么语言。
+/// 支持识别的源语言。默认自动识别锁定，手动选只是兜底。
 struct SourceLanguage: Identifiable, Hashable {
     let id: String          // Speech 识别用的 locale，如 en-US
     let displayName: String // 中文名
@@ -207,6 +225,24 @@ struct SourceLanguage: Identifiable, Hashable {
     ]
 
     static let fallback = all[0]
+
+    /// 自动识别第一梯队：开播先英/日/韩/西四路并行探测，
+    /// 比出字量和置信度，赢家锁定单路跑（省电不卡）。
+    static let probePrimary: [SourceLanguage] = Array(all.prefix(4))
+    /// 第二梯队：第一梯队没探出结果再探泰/越/法/德。
+    static let probeSecondary: [SourceLanguage] = Array(all.suffix(4))
+
+    /// 探测评分权重：日/韩/泰一句话字数天然比英文少，
+    /// 不加权会永远输给英文的乱识别。按字均信息量粗调。
+    var probeScoreWeight: Double {
+        switch id {
+        case "ja-JP": return 1.8
+        case "ko-KR": return 1.6
+        case "th-TH": return 1.4
+        case "vi-VN": return 1.1
+        default: return 1.0
+        }
+    }
 
     static func by(id: String?) -> SourceLanguage {
         all.first(where: { $0.id == id }) ?? fallback
