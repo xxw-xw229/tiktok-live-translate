@@ -136,7 +136,7 @@ enum SharedConfig {
 
     /// Broadcast 扩展的 bundle id：运行时从主 App 自己的 id 推导。
     /// 签名重映射后主 App id 变了，扩展 id 跟着变（后缀不变），
-    /// 写死原 id 会导致共享弹窗默认选的不是「直播翻译」。
+    /// 写死原 id 会导致共享弹窗默认选的不是「小蟹专属」。
     /// 注意：只在主 App 里调用；扩展里 Bundle.main 是扩展自己。
     static var broadcastExtensionBundleID: String {
         let mainID = Bundle.main.bundleIdentifier ?? "com.xiaoxie.TikTokLiveTranslate"
