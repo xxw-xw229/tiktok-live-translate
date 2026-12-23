@@ -11,7 +11,7 @@ enum SubtitleFontSize: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// 画在 720x288 字幕条帧上的中文基准字号。
+    /// 画在 720x432 字幕帧上的中文基准字号，长句在此基础上自动缩小。
     var translatedPointSize: CGFloat {
         switch self {
         case .small: return 40
@@ -47,6 +47,10 @@ enum SubtitleFontSize: String, CaseIterable, Identifiable {
 ///    （同一 buffer 反复呈现可能被合成器当成同一帧不刷新）。
 /// 5. 心跳帧 0.5 秒一帧（旧版 1 秒），文本没变也喂新帧保活。
 /// 6. 窗改宽屏矮条 720x288（2.5:1），旧版 640x360 窗占半屏。
+/// 8. 2.3 真机（build7）：中文只有一行被省略号截断、后面出不来。
+///    帧高加到 720x432（5:3），中文最多 3 行换行完整显示、长句
+///    自动缩小字号、实在超长显示尾部；原文最多 2 行、评论每条
+///    最多 2 行，全部不用省略号截断。
 /// 7. 诊断加帧计数/最后一帧时间/层状态/丢帧数，收在诊断小字区。
 @MainActor
 final class SubtitlePictureInPicture: NSObject, ObservableObject {
@@ -110,8 +114,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var lastEnqueueDate = Date.distantPast
     private var trailingEnqueueTask: Task<Void, Never>?
 
-    /// 字幕帧尺寸：宽屏矮条 2.5:1，飘在 TikTok 上不占半屏。
-    private let frameSize = CGSize(width: 720, height: 288)
+    /// 字幕帧尺寸：720x432（5:3）。2.3 加高，保证原文 2 行 +
+    /// 中文 3 行 + 评论区都放得下，飘在 TikTok 顶部仍是横条。
+    private let frameSize = CGSize(width: 720, height: 432)
 
     override init() {
         let savedSize = UserDefaults.standard.string(forKey: "settings.subtitleFontSize")
@@ -182,7 +187,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             // makeUIView 时 view 尺寸常为零，零尺寸源层会让
             // isPictureInPicturePossible 一直为 false、启动直接失败。
             displayLayer.frame = view.bounds.isEmpty
-                ? CGRect(x: 0, y: 0, width: 180, height: 72)
+                ? CGRect(x: 0, y: 0, width: 180, height: 108)
                 : view.bounds
             view.layer.addSublayer(displayLayer)
         }
@@ -593,7 +598,8 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
 /// 把字幕画成一帧图片：不透明深色底，上区标「主播说的话」大号中文
 /// + 原文小字，细线分隔，下区标「屏幕评论」小字淡字最多 2 条，
 /// 两区彻底分开不混排（没有评论时下区不占地方）。
-/// 帧 720x288 宽屏矮条，排版按尺寸比例算，不写死旧 640x360 坐标。
+/// 帧 720x432，排版按尺寸算。所有文字换行显示完整、长句自动
+/// 缩小字号、实在超长显示尾部，绝不省略号截断（2.3 修）。
 enum SubtitleRenderer {
     static func render(
         original: String,
@@ -683,58 +689,81 @@ enum SubtitleRenderer {
         )
 
         let hasScreen = !screenLines.isEmpty
-        // 布局（总高 288）：标签 14~40；原文（英文等）在上、中文大字在下
-        // （小谢定版顺序）；有评论区时原文 1 行、中文最多 2 行、
-        // 评论区占底部约 92；没有时原文 2 行、中文最多 3 行。
-        let originalHeight: CGFloat = original.isEmpty ? 0 : (hasScreen ? 28 : 58)
+        // 布局（帧高 432）：标签 14~40；原文（英文等）在上最多 2 行、
+        // 中文大字在下最多 3 行（小谢定版顺序）；有评论时底部留
+        // 144 给分隔线+标签+评论（每条最多 2 行、最多 2 条）。
+        // 全部换行完整显示：长句先自动缩小字号，实在超长显示尾部，
+        // 绝不省略号截断（build7 真机中文一行截断的修法）。
+        let originalHeight: CGFloat = original.isEmpty ? 0 : 56
         let translatedY: CGFloat = 44 + originalHeight + (original.isEmpty ? 0 : 4)
-        let translatedHeight: CGFloat = hasScreen ? 92 : 150
+        let commentAreaHeight: CGFloat = hasScreen ? 144 : 0
+        let translatedHeight = size.height - translatedY - commentAreaHeight
+            - (hasScreen ? 12 : 16)
 
-        // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空）。
+        // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空），
+        // 最多 2 行，长了缩字号/显示尾部，不截断。
         if !original.isEmpty {
+            let fitted = fitText(
+                original, baseSize: 21, minSize: 17, weight: .regular,
+                width: textWidth, maxLines: 2, maxHeight: originalHeight,
+                lineSpacing: 3
+            )
             let originalStyle = NSMutableParagraphStyle()
             originalStyle.alignment = .center
             originalStyle.lineSpacing = 3
-            originalStyle.lineBreakMode = .byTruncatingTail
+            originalStyle.lineBreakMode = .byWordWrapping
             let originalAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: hasScreen ? 21 : 23),
+                .font: UIFont.systemFont(ofSize: fitted.size),
                 .foregroundColor: UIColor(white: 0.52, alpha: 1),
                 .paragraphStyle: originalStyle,
             ]
-            (original as NSString).draw(
+            (fitted.text as NSString).draw(
                 with: CGRect(
                     x: padding,
-                    y: 44,
+                    y: 44 + max(0, (originalHeight - fitted.height) / 2),
                     width: textWidth,
                     height: originalHeight
                 ),
-                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                options: [.usesLineFragmentOrigin],
                 attributes: originalAttrs,
                 context: nil
             )
         }
 
-        // 中文译文：大字居中，在原文下面。
+        // 中文译文：大字居中，在原文下面，最多 3 行换行完整显示；
+        // 在三档基准字号基础上按长度自动缩小（下限 30），
+        // 实在超长显示最后部分（尾部），不出现省略号。
+        let fittedTranslated = fitText(
+            translated, baseSize: fontSize.translatedPointSize, minSize: 30,
+            weight: .semibold, width: textWidth, maxLines: 3,
+            maxHeight: translatedHeight, lineSpacing: 5
+        )
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
         translatedStyle.lineSpacing = 5
-        translatedStyle.lineBreakMode = .byTruncatingTail
+        translatedStyle.lineBreakMode = .byWordWrapping
         let translatedAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize.translatedPointSize, weight: .semibold),
+            .font: UIFont.systemFont(ofSize: fittedTranslated.size, weight: .semibold),
             .foregroundColor: UIColor.white,
             .paragraphStyle: translatedStyle,
         ]
-        (translated as NSString).draw(
-            with: CGRect(x: padding, y: translatedY, width: textWidth, height: translatedHeight),
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+        (fittedTranslated.text as NSString).draw(
+            with: CGRect(
+                x: padding,
+                y: translatedY + max(0, (translatedHeight - fittedTranslated.height) / 2),
+                width: textWidth,
+                height: translatedHeight
+            ),
+            options: [.usesLineFragmentOrigin],
             attributes: translatedAttrs,
             context: nil
         )
 
         // 下区「屏幕评论」：细线分隔 + 标签一行 + 评论小字淡字最多 2 条，
-        // 字号明显小于上区说话大字，绝不和说话混排。
+        // 每条单独排版、最多 2 行换行完整显示（长了缩字号/显示尾部），
+        // 字号明显小于上区说话大字，绝不和说话混排、不截断。
         if hasScreen {
-            let dividerY = size.height - 92
+            let dividerY = size.height - commentAreaHeight
             UIColor(white: 1, alpha: 0.10).setFill()
             UIBezierPath(
                 rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1)
@@ -747,29 +776,115 @@ enum SubtitleRenderer {
                 at: CGPoint(x: padding, y: dividerY + 8),
                 withAttributes: tagAttrs
             )
-            let screenStyle = NSMutableParagraphStyle()
-            screenStyle.alignment = .left
-            screenStyle.lineSpacing = 3
-            screenStyle.lineBreakMode = .byTruncatingTail
-            let screenAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 22),
-                .foregroundColor: UIColor(white: 0.62, alpha: 1),
-                .paragraphStyle: screenStyle,
-            ]
-            let screenText = screenLines.prefix(2).joined(separator: "\n")
-            (screenText as NSString).draw(
-                with: CGRect(
-                    x: padding,
-                    y: dividerY + 34,
-                    width: textWidth,
-                    height: size.height - dividerY - 40
-                ),
-                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                attributes: screenAttrs,
-                context: nil
-            )
+            let lines = Array(screenLines.prefix(2))
+            let commentsY = dividerY + 36
+            let commentsHeight = size.height - commentsY - 10
+            let perLineHeight = lines.count > 1
+                ? (commentsHeight - 4) / 2
+                : commentsHeight
+            var lineY = commentsY
+            for line in lines {
+                let fitted = fitText(
+                    line, baseSize: 20, minSize: 17, weight: .regular,
+                    width: textWidth, maxLines: 2, maxHeight: perLineHeight,
+                    lineSpacing: 2
+                )
+                let screenStyle = NSMutableParagraphStyle()
+                screenStyle.alignment = .left
+                screenStyle.lineSpacing = 2
+                screenStyle.lineBreakMode = .byWordWrapping
+                let screenAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: fitted.size),
+                    .foregroundColor: UIColor(white: 0.62, alpha: 1),
+                    .paragraphStyle: screenStyle,
+                ]
+                (fitted.text as NSString).draw(
+                    with: CGRect(
+                        x: padding, y: lineY,
+                        width: textWidth, height: perLineHeight
+                    ),
+                    options: [.usesLineFragmentOrigin],
+                    attributes: screenAttrs,
+                    context: nil
+                )
+                lineY += perLineHeight + 4
+            }
         }
 
         return pixelBuffer
+    }
+
+    /// 把文字塞进给定宽高：从基准字号起逐步缩小（下限 minSize），
+    /// 找到能完整显示（行数和高度都不超）的最大字号；
+    /// 最小字号还塞不下时，只保留能塞下的尾部文字（显示最后部分，
+    /// 不加省略号）。返回要画的文字、字号和实际占用高度。
+    private static func fitText(
+        _ text: String,
+        baseSize: CGFloat,
+        minSize: CGFloat,
+        weight: UIFont.Weight,
+        width: CGFloat,
+        maxLines: Int,
+        maxHeight: CGFloat,
+        lineSpacing: CGFloat
+    ) -> (text: String, size: CGFloat, height: CGFloat) {
+        func measure(_ value: String, size: CGFloat) -> CGFloat {
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = lineSpacing
+            style.lineBreakMode = .byWordWrapping
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: size, weight: weight),
+                .paragraphStyle: style,
+            ]
+            let rect = (value as NSString).boundingRect(
+                with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin],
+                attributes: attrs,
+                context: nil
+            )
+            return ceil(rect.height)
+        }
+        func fits(_ value: String, size: CGFloat) -> CGFloat? {
+            let height = measure(value, size: size)
+            let lineHeight = UIFont.systemFont(ofSize: size, weight: weight).lineHeight
+            let lines = Int(ceil((height + lineSpacing) / (lineHeight + lineSpacing)))
+            return (height <= maxHeight + 1 && lines <= maxLines) ? height : nil
+        }
+
+        var size = baseSize
+        while size > minSize {
+            if let height = fits(text, size: size) {
+                return (text, size, height)
+            }
+            size = max(minSize, size - 2)
+        }
+        if let height = fits(text, size: minSize) {
+            return (text, minSize, height)
+        }
+
+        // 超长：二分找能塞下的最长尾部，显示最后部分而不是开头。
+        let chars = Array(text)
+        var low = 0
+        var high = chars.count
+        while low < high {
+            let mid = (low + high + 1) / 2
+            let suffix = String(chars.suffix(mid))
+            if fits(suffix, size: minSize) != nil {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        var tail = String(chars.suffix(low))
+        // 尾部若从英文单词中间开始，丢掉残缺的半个词再显示。
+        if low < chars.count, let first = tail.first,
+           first.isASCII, first.isLetter || first.isNumber {
+            let before = chars[chars.count - low - 1]
+            if before.isASCII, before.isLetter || before.isNumber,
+               let space = tail.firstIndex(of: " ") {
+                tail = String(tail[tail.index(after: space)...])
+            }
+        }
+        return (tail, minSize, measure(tail, size: minSize))
     }
 }
