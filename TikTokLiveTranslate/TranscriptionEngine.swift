@@ -81,6 +81,13 @@ final class TranscriptionEngine: ObservableObject {
     /// 用户亲手点了「停止翻译」才为 true。闪退/重启后为 false，
     /// 检测到共享还在跑就自动恢复听声音，不用用户再点。
     private(set) var userStoppedTranslation = false
+    /// 上一次共享停下是不是扩展明确写的「已停止」
+    /// （用户停共享/暂停，扩展立刻写 running=false）。
+    /// true = 真停了，之后再开是重新开始共享，小窗该自动飘；
+    /// false = 只是心跳断了的抖动（标记还开着、心跳过期），
+    /// 心跳恢复不算重新共享，用户手动关过的小窗不许自己再飘。
+    /// 初始 true：第一次开始共享就是新共享。
+    private(set) var lastBroadcastStopWasExplicit = true
     /// 语音识别权限被拒时为 true，界面显示去设置打开的提示和按钮。
     @Published private(set) var speechPermissionDenied = false
     /// 最近音频电平 0~1（主 App 实际读到的声音），诊断条显示。
@@ -570,6 +577,10 @@ final class TranscriptionEngine: ObservableObject {
                 }
             } else {
                 broadcastAliveSince = nil
+                // 区分真停与心跳抖动：最新标记 running=false 是
+                // 扩展明确写的停止；标记还开着只是心跳过期，
+                // 恢复时不算重新共享（见 lastBroadcastStopWasExplicit）。
+                lastBroadcastStopWasExplicit = latest.map { !$0.running } ?? true
                 statusText = "共享停了，点大按钮重新开始共享"
             }
         }

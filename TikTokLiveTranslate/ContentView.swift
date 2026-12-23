@@ -192,7 +192,9 @@ struct ContentView: View {
                     screenEngine.start()
                 }
                 // 共享确认连接：先把字幕窗飘出来，再自动跳 TikTok。
-                pip.start()
+                // 只有真重新开始共享（上次是明确停止）才清手动关闭；
+                // 心跳抖动恢复走门控，用户手动关过就保持关。
+                pip.start(clearManualClose: engine.lastBroadcastStopWasExplicit)
                 if autoOpenTikTok, !autoOpenedThisBroadcast {
                     autoOpenedThisBroadcast = true
                     openTikTokAfterDelay()
@@ -259,6 +261,9 @@ struct ContentView: View {
         if engine.isBroadcastRunning {
             if !engine.isRunning {
                 return "共享已开始，点「重新开始」听声音"
+            }
+            if pip.userClosedWindow, !pip.isActive {
+                return "字幕窗已手动关闭，点「飘出字幕窗」再打开"
             }
             if engine.isMusicShielded {
                 return "♪ 背景音乐，已屏蔽"
@@ -472,7 +477,9 @@ struct ContentView: View {
                     .foregroundStyle(.black)
                 Text(engine.isBroadcastRunning
                      ? (engine.isRunning
-                        ? "字幕窗飘在 TikTok 上，评论在下区"
+                        ? (pip.userClosedWindow && !pip.isActive
+                           ? "字幕窗已手动关闭，点下面「飘出字幕窗」再打开"
+                           : "字幕窗飘在 TikTok 上，评论在下区")
                         : "共享已开始，点下面「重新开始」听声音")
                      : "弹窗选「小蟹专属」，再点「开始录制」")
                     .font(.system(size: 13))
@@ -622,6 +629,8 @@ struct ContentView: View {
     private var actionRow: some View {
         HStack(spacing: 10) {
             Button {
+                // 打开 TikTok 不算明确要窗：手动关过就保持关，
+                // 只切过去，不把窗又飘出来。
                 pip.start()
                 openTikTok()
             } label: {
@@ -630,7 +639,8 @@ struct ContentView: View {
             .buttonStyle(.plain)
 
             Button {
-                pip.start()
+                // 明确操作：清手动关闭标记，窗重新飘出。
+                pip.start(clearManualClose: true)
             } label: {
                 smallButtonLabel("飘出字幕窗")
             }
@@ -649,8 +659,8 @@ struct ContentView: View {
                     screenEngine.start()
                     pip.update(original: "", translated: "正在听…")
                     // 重新开翻译小窗自动打开（停过再开也要飘，
-                    // 不只第一次共享时飘）。
-                    pip.start()
+                    // 不只第一次共享时飘）。明确操作，清手动关闭。
+                    pip.start(clearManualClose: true)
                 } label: {
                     smallButtonLabel("重新开始")
                 }

@@ -100,6 +100,13 @@ enum SubtitleWindowSize: String, CaseIterable, Identifiable {
 @MainActor
 final class SubtitlePictureInPicture: NSObject, ObservableObject {
     @Published private(set) var isActive = false
+    /// 用户亲手点小窗左上 × 关掉后为 true（真机 2026-12-24：
+    /// 点「重新开始」小窗自动打开，手动关掉后切桌面/其他软件
+    /// 又自己跳出来）。手动关了就保持关：切桌面、切其他 App、
+    /// 回前台、共享心跳恢复都不许自动再飘；只有用户点
+    /// 「飘出字幕窗」/「重新开始」或重新开始共享才清掉。
+    /// 程序自己关的（停止翻译/共享断开/改尺寸重启）不设它。
+    @Published private(set) var userClosedWindow = false
     /// 字幕窗状态一句话：未启动/启动中/已飘出/启动失败+原因。
     @Published private(set) var stateText = "字幕窗未启动"
     /// 帧诊断一句话：已喂帧数、最后一帧时间、显示层状态、丢帧数。
@@ -396,7 +403,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         let controller = AVPictureInPictureController(contentSource: source)
         controller.delegate = self
         // 切到 TikTok 时自动进画中画，不用小谢再点。
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        // 但手动关过小窗后必须关掉这个自动开关：手动关只是把窗
+        // 收回内嵌源窗，开关还开着的话一切到桌面/其他软件，
+        // 系统就把内嵌播放自动转成画中画，窗又自己跳出来
+        // （真机视频根因）。明确点飘出/重新开始时 start() 再打开。
+        controller.canStartPictureInPictureAutomaticallyFromInline = !userClosedWindow
         // 直播式字幕没有快进快退，线性播放隐藏多余控件。
         controller.requiresLinearPlayback = true
         pipController = controller
@@ -407,7 +418,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         ) { [weak self] _, change in
             guard change.newValue == true else { return }
             Task { @MainActor in
-                guard let self, self.pendingStart, !self.isActive else { return }
+                guard let self, self.pendingStart, !self.isActive,
+                      !self.userClosedWindow else { return }
                 self.attemptStart()
             }
         }
@@ -427,11 +439,26 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// AVKitErrorDomain -1001），后台只能靠 canStartAutomatically。
     /// TikTok 自己的小窗飘着时系统只有一个画中画位，我们启动必失败，
     /// 所以失败要隔 1 秒重试并明示关掉 TikTok 小窗。
-    func start() {
+    /// clearManualClose=true 只给明确操作用：用户点「飘出字幕窗」/
+    /// 「重新开始」、重新开始共享（停→开边沿）、改尺寸程序重启。
+    /// 其余自动调用（冷启动、回前台、心跳恢复、打开 TikTok）
+    /// 一律默认 false，手动关过就直接返回，绝不自己再飘。
+    func start(clearManualClose: Bool = false) {
         guard isSupported else {
             stateText = "这台手机不支持画中画字幕窗"
             return
         }
+        if clearManualClose { userClosedWindow = false }
+        guard !userClosedWindow else {
+            pendingStart = false
+            retryTask?.cancel()
+            retryTask = nil
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+            stateText = "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+            return
+        }
+        // 明确要飘了，把切后台自动进画中画打开（手动关时关掉过）。
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = true
         pendingStart = true
         expectedStop = false
         startRetryCount = 0
@@ -451,7 +478,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// （最多约 20 次，覆盖关 TikTok 小窗、共享弹窗刚关 scene
     /// 还没活跃等情况）。旧版这里连喂三帧，容易把层打进 failed。
     private func attemptStart() {
-        guard pendingStart, !isActive else { return }
+        // 重试链也要过手动关闭门控：启动重试期间用户关了窗，
+        // 不许重试把窗又飘出来。
+        guard pendingStart, !isActive, !userClosedWindow else { return }
         activateAudioSession()
         prepareController()
         syncTimebase()
@@ -514,7 +543,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard let self, !Task.isCancelled else { return }
             self.resizeRestartTask = nil
-            self.start()
+            // 改尺寸是程序重启（重启前窗正飘着），不是手动关闭，
+            // 必须恢复飘出，不受手动关闭门控影响。
+            self.start(clearManualClose: true)
         }
     }
 
@@ -531,8 +562,14 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         trailingEnqueueTask = nil
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
+        // 程序关窗（停止翻译/共享断开）：不设手动关闭标记，
+        // 下次明确开始/重新共享照常飘；但关掉切后台自动开关，
+        // 免得停了之后切走又被系统自动转成画中画飘出来。
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         pipController?.stopPictureInPicture()
-        stateText = "字幕窗已关闭"
+        stateText = userClosedWindow
+            ? "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+            : "字幕窗已关闭"
     }
 
     private func activateAudioSession() {
@@ -725,6 +762,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
     ) {
         Task { @MainActor in
             self.isActive = true
+            self.userClosedWindow = false
             self.pendingStart = false
             self.retryTask?.cancel()
             self.stateText = "字幕窗已飘出"
@@ -744,10 +782,25 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             let wasActive = self.isActive
             self.isActive = false
             if self.expectedStop {
+                // 程序自己关的（停止翻译/共享断开/改尺寸重启）：
+                // 不设手动关闭标记，该恢复时照常恢复。
                 self.expectedStop = false
                 self.stateText = "字幕窗已关闭"
             } else if wasActive {
-                self.stateText = "字幕窗被关了（可能被 TikTok 小窗顶掉），点「飘出字幕窗」恢复"
+                // 窗正飘着、没有程序关闭标记却停了 = 用户点 ×
+                // 手动关闭（或被系统/TikTok 小窗顶掉，同等对待）。
+                // 记住手动关闭：停掉一切自动恢复链，并关掉切后台
+                // 自动进画中画，否则切桌面/其他软件窗又跳出来。
+                // 只有点「飘出字幕窗」/「重新开始」/重新共享才再飘。
+                self.userClosedWindow = true
+                self.pendingStart = false
+                self.retryTask?.cancel()
+                self.retryTask = nil
+                self.resizeRestartTask?.cancel()
+                self.resizeRestartTask = nil
+                self.pipController?
+                    .canStartPictureInPictureAutomaticallyFromInline = false
+                self.stateText = "字幕窗已手动关闭，点「飘出字幕窗」再打开"
             }
             self.refreshFrameDiagnostic()
         }
@@ -766,7 +819,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             // 常见原因是 TikTok 小窗占位，关掉后重试就能成。
             self.stateText = "字幕窗启动失败（\(detail)），重试中…关掉 TikTok 小窗试试"
             self.refreshFrameDiagnostic()
-            if self.pendingStart {
+            if self.pendingStart, !self.userClosedWindow {
                 self.scheduleStartRetry()
             }
         }
