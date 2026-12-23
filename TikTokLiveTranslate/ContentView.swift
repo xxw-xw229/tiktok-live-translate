@@ -34,6 +34,8 @@ struct ContentView: View {
     @AppStorage("settings.autoLanguage") private var autoLanguage = true
     /// 屏幕文字翻译（评论/标题），默认开。
     @AppStorage("settings.screenText") private var screenTextEnabled = true
+    /// 屏蔽背景音乐（歌词不翻译），默认开。
+    @AppStorage("settings.blockMusic") private var blockMusicEnabled = true
     /// 手动选语言兜底区是否展开（第二层，一般不用）。
     @State private var showManualLanguages = false
     /// 诊断小字区默认收起（第二层），出问题时点开定位。
@@ -106,6 +108,7 @@ struct ContentView: View {
             updateLanguageLabel()
             prepareLanguagePack()
             engine.start()
+            engine.setMusicShieldEnabled(blockMusicEnabled)
             screenEngine.setEnabled(screenTextEnabled)
             screenEngine.start()
             pip.update(original: "", translated: "正在听…")
@@ -114,6 +117,16 @@ struct ContentView: View {
             engine.setAutoMode(auto)
             updateLanguageLabel()
             prepareLanguagePack()
+        }
+        .onChange(of: blockMusicEnabled) { _, enabled in
+            engine.setMusicShieldEnabled(enabled)
+        }
+        .onChange(of: engine.isMusicShielded) { _, shielded in
+            // 屏蔽生效时字幕窗给小提示，免得以为坏了；
+            // 解除后等下一句新字幕自然覆盖，不恢复旧句。
+            if shielded {
+                pip.update(original: "", translated: "♪ 背景音乐，已屏蔽")
+            }
         }
         .onChange(of: screenTextEnabled) { _, enabled in
             screenEngine.setEnabled(enabled)
@@ -218,6 +231,9 @@ struct ContentView: View {
             return "还没开始，点大按钮开始共享"
         }
         if engine.isBroadcastRunning {
+            if engine.isMusicShielded {
+                return "♪ 背景音乐，已屏蔽"
+            }
             return engine.originalText.isEmpty
                 ? "正在听，自动识别语言中"
                 : "翻译中，窗飘在 TikTok 上"
@@ -726,6 +742,13 @@ struct ContentView: View {
                 settingLabel(
                     "屏幕文字翻译（默认开）",
                     "自动读评论、标题翻成中文，显示在「屏幕评论」区，和主播说的话分开。画面只在这台手机里识别，不存、不上传。"
+                )
+            }
+            rowDivider
+            Toggle(isOn: $blockMusicEnabled) {
+                settingLabel(
+                    "屏蔽背景音乐（默认开）",
+                    "自动识别背景音乐和唱歌，这段时间不翻译歌词；主播一开口立刻恢复。背景音乐下说话照常翻。"
                 )
             }
         }

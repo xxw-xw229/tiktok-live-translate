@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import SoundAnalysis
 import Speech
 import Translation
 
@@ -28,6 +29,32 @@ private final class RecognitionLane {
     init(language: SourceLanguage) {
         self.language = language
     }
+}
+
+/// 背景音乐分类观察者：SoundAnalysis 回调在分析队列上，
+/// 只把 music/singing/speech 三个置信度转回主线程，不碰识别主线。
+private final class MusicClassifyObserver: NSObject, SNResultsObserving {
+    var onResult: ((Double, Double, Double) -> Void)?
+
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        guard let result = result as? SNClassificationResult else { return }
+        var music = 0.0, singing = 0.0, speech = 0.0
+        for classification in result.classifications {
+            switch classification.identifier {
+            case "music": music = classification.confidence
+            case "singing": singing = classification.confidence
+            case "speech": speech = classification.confidence
+            default: break
+            }
+        }
+        onResult?(music, singing, speech)
+    }
+
+    func request(_ request: SNRequest, didFailWithError error: Error) {
+        // 分类失败静默降级：不屏蔽，绝不影响识别主线。
+    }
+
+    func requestDidComplete(_ request: SNRequest) {}
 }
 
 /// 主 App 的发动机：从共享环形缓冲读扩展转发的直播/视频声音，
@@ -65,6 +92,12 @@ final class TranscriptionEngine: ObservableObject {
     /// 语言包状态，ContentView 的 translationTask 回填。
     @Published var languagePackText: String = "语言包未检查"
     @Published private(set) var isRunning = false
+    /// 背景音乐屏蔽是否生效中：生效时不更新字幕，界面显示提示，
+    /// 免得用户以为坏了。主播一开口立刻解除。
+    @Published private(set) var isMusicShielded = false
+    /// 是否屏蔽背景音乐，默认开，设置第二层可关。
+    @Published private(set) var musicShieldEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.blockMusic") as? Bool ?? true
     /// 是否自动识别语言，默认开（全自动不用手动）。
     @Published private(set) var isAutoMode: Bool =
         UserDefaults.standard.object(forKey: "settings.autoLanguage") as? Bool ?? true
@@ -130,6 +163,21 @@ final class TranscriptionEngine: ObservableObject {
     private var lastAudibleAt: Date?
     private var lastDiagnosticAt = Date.distantPast
     private var warnedNoAudio = false
+    // 背景音乐分类：独立队列攒约 0.5 秒音频分析一次，不堵识别主线。
+    private var musicAnalyzer: SNAudioStreamAnalyzer?
+    private var musicObserver: MusicClassifyObserver?
+    private let musicQueue = DispatchQueue(label: "music.classify", qos: .utility)
+    private var musicSamples: [Int16] = []
+    private var musicFramePosition: AVAudioFramePosition = 0
+    private var musicAnalyzerFailed = false
+    /// 最近一次分类置信度（进入/退出屏蔽判定用）。
+    private var lastMusicConfidence = 0.0
+    private var lastSingingConfidence = 0.0
+    private var lastSpeechSoundConfidence = 0.0
+    /// 连续命中「纯音乐」窗口数：连中 2 个（约 1 秒）才屏蔽，防误杀。
+    private var musicCandidateWindows = 0
+    /// 最近一次可信说话时间：音乐+说话时不屏蔽，靠它判断。
+    private var lastConfidentSpeechAt = Date.distantPast
 
     /// Speech 单次识别任务有约 1 分钟上限，到点主动重启，衔接不断句太久。
     private let maxRecognitionSeconds: TimeInterval = 50
@@ -168,6 +216,16 @@ final class TranscriptionEngine: ObservableObject {
         if isRunning { restartRecognition() }
     }
 
+    /// 开/关背景音乐屏蔽。关掉立刻解除屏蔽恢复翻译。
+    func setMusicShieldEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "settings.blockMusic")
+        musicShieldEnabled = enabled
+        if !enabled {
+            musicCandidateWindows = 0
+            setMusicShielded(false)
+        }
+    }
+
     // MARK: - 启停
 
     func start() {
@@ -190,6 +248,7 @@ final class TranscriptionEngine: ObservableObject {
                 statusText = "共享容器拿不到，声音传不过来（看下面诊断行）"
             }
             ring?.skipToLatest()
+            startMusicAnalyzer()
             startRecognition()
             startPump()
             if isBroadcastRunning {
@@ -204,6 +263,7 @@ final class TranscriptionEngine: ObservableObject {
         isRunning = false
         pumpTimer?.invalidate()
         pumpTimer = nil
+        stopMusicAnalyzer()
         stopRecognition()
         recognitionGeneration += 1
         pendingSamples = []
@@ -272,6 +332,10 @@ final class TranscriptionEngine: ObservableObject {
         }
         checkNoAudioWarning()
 
+        // 同一路音频分一份给背景音乐分类（攒 0.5 秒一次，独立队列）。
+        feedMusicAnalyzer(samples)
+        // 屏蔽期间别触发 15 秒无字重探：音乐不是主播换语言。
+        if isMusicShielded { lastRecognizedAt = Date() }
         // 单路（锁定/手动）跑满 50 秒主动重启防任务上限断句。
         if lanes.count == 1,
            Date().timeIntervalSince(recognitionStartedAt) > maxRecognitionSeconds {
@@ -384,6 +448,116 @@ final class TranscriptionEngine: ObservableObject {
                 broadcastAliveSince = nil
                 statusText = "等屏幕共享开始：点下面蓝色大按钮"
             }
+        }
+    }
+
+    // MARK: - 背景音乐识别与屏蔽（SoundAnalysis，静默降级）
+
+    private func startMusicAnalyzer() {
+        stopMusicAnalyzer()
+        guard !musicAnalyzerFailed,
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: SharedConfig.sampleRate,
+                channels: 1,
+                interleaved: false
+              ) else { return }
+        do {
+            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+            // 1 秒窗口、50% 重叠：约每 0.5 秒出一次分类结果。
+            request.windowDuration = CMTime(seconds: 1, preferredTimescale: 1000)
+            request.overlapFactor = 0.5
+            let observer = MusicClassifyObserver()
+            observer.onResult = { [weak self] music, singing, speech in
+                Task { @MainActor in
+                    self?.handleMusicClassification(
+                        music: music, singing: singing, speech: speech)
+                }
+            }
+            let analyzer = SNAudioStreamAnalyzer(format: format)
+            try analyzer.add(request, withObserver: observer)
+            musicAnalyzer = analyzer
+            musicObserver = observer
+            musicFramePosition = 0
+            musicSamples = []
+        } catch {
+            // 分类器建不起来就永久降级为不屏蔽，不影响识别。
+            musicAnalyzerFailed = true
+            musicAnalyzer = nil
+            musicObserver = nil
+        }
+    }
+
+    private func stopMusicAnalyzer() {
+        musicAnalyzer?.removeAllRequests()
+        musicAnalyzer = nil
+        musicObserver = nil
+        musicSamples = []
+        musicCandidateWindows = 0
+        setMusicShielded(false)
+    }
+
+    /// 攒够约 0.5 秒（8000 采样 @16k）就送分析队列一次。
+    /// 主线程只做数组追加，分析在独立队列，不增加字幕延迟。
+    private func feedMusicAnalyzer(_ samples: [Int16]) {
+        guard musicShieldEnabled, let analyzer = musicAnalyzer else { return }
+        musicSamples.append(contentsOf: samples)
+        // 分析跟不上时丢旧的，绝不无限攒。
+        if musicSamples.count > 48_000 {
+            musicSamples.removeFirst(musicSamples.count - 48_000)
+        }
+        guard musicSamples.count >= 8_000,
+              let buffer = makePCMBuffer(from: musicSamples) else { return }
+        musicSamples = []
+        let position = musicFramePosition
+        musicFramePosition += AVAudioFramePosition(buffer.frameLength)
+        musicQueue.async {
+            analyzer.analyze(buffer, atAudioFramePosition: position)
+        }
+    }
+
+    /// 屏蔽判定（保守，防误杀主播说话）：
+    /// - 歌唱置信度 >0.7：歌词不翻译，算纯音乐窗口；
+    /// - 音乐置信度 >0.7 且声音分类不像说话、且最近 1.5 秒没有
+    ///   可信识别词：算纯音乐窗口（背景音乐+说话不屏蔽）；
+    /// - 连中 2 个窗口（约 1 秒）才真正屏蔽；
+    /// - 音乐和歌唱都降到 0.5 以下立刻解除。
+    /// 主播开口的快速恢复在 handleResult 里，不等分类窗口。
+    private func handleMusicClassification(music: Double, singing: Double,
+                                           speech: Double) {
+        guard isRunning, musicShieldEnabled else { return }
+        lastMusicConfidence = music
+        lastSingingConfidence = singing
+        lastSpeechSoundConfidence = speech
+        let spokeRecently = Date().timeIntervalSince(lastConfidentSpeechAt) < 1.5
+        let pureMusic = singing > 0.7
+            || (music > 0.7 && speech < 0.5 && !spokeRecently)
+        if pureMusic {
+            musicCandidateWindows += 1
+            if musicCandidateWindows >= 2 {
+                setMusicShielded(true)
+            }
+        } else {
+            musicCandidateWindows = 0
+            if music < 0.5, singing < 0.5 {
+                setMusicShielded(false)
+            }
+        }
+    }
+
+    private func setMusicShielded(_ shielded: Bool) {
+        guard shielded != isMusicShielded else { return }
+        isMusicShielded = shielded
+        if shielded {
+            // 屏蔽期间被节流挡下的待翻句作废，免得解除后翻出歌词。
+            pendingTranslate = nil
+            pendingTranslateTask?.cancel()
+            pendingTranslateTask = nil
+            recognitionStateText = "背景音乐，已屏蔽（主播开口自动恢复）"
+        } else if isRunning {
+            recognitionStateText = "识别中"
+            // 探测期被音乐打断过：重新探测，别拿歌词锁语言。
+            if isProbing { restartRecognition() }
         }
     }
 
@@ -592,6 +766,17 @@ final class TranscriptionEngine: ObservableObject {
         lane.score = Double(text.count) * lane.language.probeScoreWeight
             * (0.5 + avgConfidence)
 
+        // 可信说话证据（真实置信度够高、不是一两个字）：
+        // 音乐+说话不屏蔽；屏蔽中主播一开口立刻恢复（<1 秒，
+        // 不等音乐分类窗口）。歌唱置信度还高时不恢复，歌词不翻。
+        if !confidences.isEmpty, avgConfidence >= 0.3, text.count >= 2 {
+            lastConfidentSpeechAt = Date()
+            if isMusicShielded, lastSingingConfidence <= 0.7 {
+                musicCandidateWindows = 0
+                setMusicShielded(false)
+            }
+        }
+
         if isProbing {
             // 探测期间不干等锁定：最领先那路的半句立刻上字幕翻译。
             if let leader = lanes.max(by: { $0.score < $1.score }), leader === lane {
@@ -623,7 +808,7 @@ final class TranscriptionEngine: ObservableObject {
     /// 探测判定：够强提前锁定；到时比评分锁定/换梯队/回退。
     /// 防抖：锁定后不轻易切换，只靠 15 秒无字或连续低置信重探。
     private func evaluateProbeIfNeeded() {
-        guard isRunning, isProbing, !lanes.isEmpty else { return }
+        guard isRunning, isProbing, !lanes.isEmpty, !isMusicShielded else { return }
         let elapsed = Date().timeIntervalSince(probeStartedAt)
         let ranked = lanes.sorted { $0.score > $1.score }
         guard let best = ranked.first else { return }
@@ -784,6 +969,9 @@ final class TranscriptionEngine: ObservableObject {
         language: SourceLanguage,
         recordHistory: Bool
     ) {
+        // 背景音乐屏蔽中：不更新字幕、不翻译、不记历史。
+        // 识别本身照常跑，主播开口靠 handleResult 立刻解除。
+        guard !isMusicShielded else { return }
         originalText = text
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
