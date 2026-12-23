@@ -393,6 +393,7 @@ final class ScreenTextEngine: ObservableObject {
         if let scriptCode { return scriptCode }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
+        if recognizer.dominantLanguage?.rawValue == "tl" { return "fil" }
         switch recognizer.dominantLanguage {
         case .english: return "en"
         case .spanish: return "es"
@@ -404,7 +405,6 @@ final class ScreenTextEngine: ObservableObject {
         case .thai: return "th"
         case .indonesian: return "id"
         case .malay: return "ms"
-        case .tagalog: return "fil"
         case .portuguese: return "pt"
         case .russian: return "ru"
         case .arabic: return "ar"
