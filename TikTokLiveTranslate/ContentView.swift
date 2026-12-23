@@ -40,6 +40,7 @@ struct ContentView: View {
     @State private var showManualLanguages = false
     /// 诊断小字区默认收起（第二层），出问题时点开定位。
     @State private var showDiagnostics = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -112,6 +113,26 @@ struct ContentView: View {
             screenEngine.setEnabled(screenTextEnabled)
             screenEngine.start()
             pip.update(original: "", translated: "正在听…")
+            // 冷启动/闪退重启后扩展可能还在跑：立刻查一次并同步界面，
+            // 不要显示「还没开始」让用户重复点。共享在跑就飘窗。
+            engine.refreshBroadcastStateNow()
+            if engine.isBroadcastRunning {
+                broadcastWasRunning = true
+                pip.start()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 回前台立刻查共享状态，不等下一轮轮询。
+            if phase == .active {
+                engine.refreshBroadcastStateNow()
+                if engine.isBroadcastRunning {
+                    broadcastWasRunning = true
+                    if !engine.isRunning, !engine.userStoppedTranslation {
+                        engine.start()
+                        screenEngine.start()
+                    }
+                }
+            }
         }
         .onChange(of: autoLanguage) { _, auto in
             engine.setAutoMode(auto)
@@ -164,6 +185,12 @@ struct ContentView: View {
         .onChange(of: engine.isBroadcastRunning) { _, running in
             if running {
                 broadcastWasRunning = true
+                // 闪退/重启后共享还在跑、引擎没启动：自动恢复听声音
+                // （用户亲手停过翻译则不自动开，状态行会提示点重新开始）。
+                if !engine.isRunning, !engine.userStoppedTranslation {
+                    engine.start()
+                    screenEngine.start()
+                }
                 // 共享确认连接：先把字幕窗飘出来，再自动跳 TikTok。
                 pip.start()
                 if autoOpenTikTok, !autoOpenedThisBroadcast {
@@ -227,16 +254,21 @@ struct ContentView: View {
         if engine.speechPermissionDenied {
             return "语音识别没权限，去设置打开"
         }
-        if !engine.isRunning {
-            return "还没开始，点大按钮开始共享"
-        }
+        // 共享状态优先于引擎状态：共享开着就明说已开始，
+        // 哪怕翻译引擎停了（闪退重启/亲手停止），也不误报没开始。
         if engine.isBroadcastRunning {
+            if !engine.isRunning {
+                return "共享已开始，点「重新开始」听声音"
+            }
             if engine.isMusicShielded {
                 return "♪ 背景音乐，已屏蔽"
             }
             return engine.originalText.isEmpty
-                ? "正在听，自动识别语言中"
+                ? "共享已开始，正在听，自动识别语言中"
                 : "翻译中，窗飘在 TikTok 上"
+        }
+        if engine.isCheckingBroadcast {
+            return "正在检测共享状态…"
         }
         if broadcastWasRunning {
             return "共享停了，点开始重新来"
@@ -246,10 +278,11 @@ struct ContentView: View {
 
     private var statusColor: Color {
         if engine.speechPermissionDenied { return Theme.danger }
-        if !engine.isRunning { return Color.white.opacity(0.35) }
         if engine.isBroadcastRunning {
+            if !engine.isRunning { return Theme.warning }
             return engine.originalText.isEmpty ? Theme.warning : Theme.success
         }
+        if engine.isCheckingBroadcast { return Theme.warning }
         return broadcastWasRunning ? Theme.danger : Color.white.opacity(0.35)
     }
 
@@ -440,7 +473,9 @@ struct ContentView: View {
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(.black)
                 Text(engine.isBroadcastRunning
-                     ? "字幕窗飘在 TikTok 上，评论在下区"
+                     ? (engine.isRunning
+                        ? "字幕窗飘在 TikTok 上，评论在下区"
+                        : "共享已开始，点下面「重新开始」听声音")
                      : "弹窗选「小蟹专属」，再点「开始录制」")
                     .font(.system(size: 13))
                     .foregroundStyle(.black.opacity(0.55))

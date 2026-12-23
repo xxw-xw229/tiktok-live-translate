@@ -75,6 +75,12 @@ final class TranscriptionEngine: ObservableObject {
     @Published private(set) var translatedText: String = "还没听到声音，去直播间试试"
     @Published private(set) var statusText: String = "还没开始"
     @Published private(set) var isBroadcastRunning = false
+    /// 冷启动/回前台第一眼还没查完时为 true，界面显示「正在检测」，
+    /// 不要一上来就误报「还没开始」让用户重复点开始。
+    @Published private(set) var isCheckingBroadcast = true
+    /// 用户亲手点了「停止翻译」才为 true。闪退/重启后为 false，
+    /// 检测到共享还在跑就自动恢复听声音，不用用户再点。
+    private(set) var userStoppedTranslation = false
     /// 语音识别权限被拒时为 true，界面显示去设置打开的提示和按钮。
     @Published private(set) var speechPermissionDenied = false
     /// 最近音频电平 0~1（主 App 实际读到的声音），诊断条显示。
@@ -160,6 +166,10 @@ final class TranscriptionEngine: ObservableObject {
     private var pendingSamples: [Int16] = []
     private let maxPendingSamples = 48_000
     private var broadcastAliveSince: Date?
+    /// 共享状态独立监测：不挂在音频泵上。旧版只在 pumpOnce 里刷新，
+    /// 引擎一停（点停止翻译/闪退重启后没启动）就永远不再检测，
+    /// 共享明明开着却一直显示「还没开始」（真机截图）。
+    private var broadcastMonitorTimer: Timer?
     private var lastAudibleAt: Date?
     private var lastDiagnosticAt = Date.distantPast
     private var warnedNoAudio = false
@@ -212,6 +222,43 @@ final class TranscriptionEngine: ObservableObject {
     private var consumedGeneration = -1
     private var consumedLanguageID = ""
 
+    init() {
+        // 冷启动立刻查一次：闪退/重启后扩展可能还在跑，
+        // 第一眼就要显示对，不要等音频泵或下一轮轮询。
+        refreshBroadcastState()
+        startBroadcastMonitor()
+        // 扩展每次写心跳都发 Darwin 通知，收到立刻刷新。
+        // 旧版扩展发了通知但主 App 没人听，只能靠泵轮询。
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let engine = Unmanaged<TranscriptionEngine>
+                    .fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in engine.refreshBroadcastState() }
+            },
+            SharedConfig.broadcastStateNotification as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    /// 每 0.5 秒查一次共享状态，与识别引擎是否运行无关。
+    private func startBroadcastMonitor() {
+        broadcastMonitorTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshBroadcastState() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        broadcastMonitorTimer = timer
+    }
+
+    /// 回前台/界面出现时立刻查，不等下一轮。
+    func refreshBroadcastStateNow() {
+        refreshBroadcastState()
+    }
+
     // MARK: - 模式切换
 
     /// 开/关自动识别。界面默认开；手动选语言时关。
@@ -249,6 +296,8 @@ final class TranscriptionEngine: ObservableObject {
     // MARK: - 启停
 
     func start() {
+        userStoppedTranslation = false
+        refreshBroadcastState()
         guard !isRunning else { return }
         isRunning = true
         lastFullRecognizedText = ""
@@ -277,12 +326,13 @@ final class TranscriptionEngine: ObservableObject {
             if isBroadcastRunning {
                 statusText = "正在听直播声音"
             } else {
-                statusText = "等屏幕共享开始：点下面蓝色大按钮"
+                statusText = "还没开始共享：点大按钮开始共享"
             }
         }
     }
 
     func stop() {
+        userStoppedTranslation = true
         isRunning = false
         pumpTimer?.invalidate()
         pumpTimer = nil
@@ -429,25 +479,55 @@ final class TranscriptionEngine: ObservableObject {
     }
 
     private func refreshBroadcastState() {
-        // 跨进程读 UserDefaults 可能有缓存，每秒强制同步一次。
         let now = Date()
-        if now.timeIntervalSince(lastDiagnosticAt) >= 1 {
-            lastDiagnosticAt = now
-            SharedConfig.sharedDefaults?.synchronize()
-        }
+        // 跨进程 UserDefaults 可能有缓存，每次刷新强制同步；
+        // 文件心跳优先（无缓存），两边取时间戳更新的那个。
+        SharedConfig.sharedDefaults?.synchronize()
         let defaults = SharedConfig.sharedDefaults
-        let running = defaults?.bool(forKey: SharedConfig.broadcastRunningKey) ?? false
-        let heartbeat = defaults?.double(forKey: SharedConfig.broadcastHeartbeatKey) ?? 0
-        let heartbeatAge = heartbeat > 0 ? now.timeIntervalSince1970 - heartbeat : -1
-        let alive = running && heartbeatAge >= 0 && heartbeatAge < 6
 
-        // 心跳文案 0.5 秒发布一次即可（状态判定本身每泵都做，不受影响）。
+        var candidates: [(running: Bool, timestamp: Double)] = []
+        if let file = SharedConfig.readBroadcastHeartbeat() {
+            candidates.append(file)
+        }
+        let defaultsHeartbeat = defaults?.double(
+            forKey: SharedConfig.broadcastHeartbeatKey) ?? 0
+        if defaultsHeartbeat > 0 {
+            candidates.append((
+                running: defaults?.bool(
+                    forKey: SharedConfig.broadcastRunningKey) ?? false,
+                timestamp: defaultsHeartbeat
+            ))
+        }
+        let latest = candidates.max(by: { $0.timestamp < $1.timestamp })
+        let running = latest?.running ?? false
+        let heartbeatAge = latest.map { now.timeIntervalSince1970 - $0.timestamp } ?? -1
+
+        // 副证据：扩展最近写过音频电平/屏幕帧，也说明它还活着。
+        let audioAge = (defaults?.double(forKey: SharedConfig.broadcastAudioAtKey) ?? 0)
+        let frameAge = (defaults?.double(forKey: SharedConfig.screenFrameAtKey) ?? 0)
+        let sideEvidenceFresh =
+            (audioAge > 0 && now.timeIntervalSince1970 - audioAge < 6)
+            || (frameAge > 0 && now.timeIntervalSince1970 - frameAge < 6)
+
+        // 心跳每 2 秒一次：新鲜线 6 秒，容忍偶尔延迟两拍；
+        // 已判活着时放宽到 7 秒防抖，共享正常停止时扩展会
+        // 立刻写 running=false，不用等超时，所以停后马上变回。
+        // 时间戳略在未来（时钟差）不误判死。
+        let freshLimit: TimeInterval = isBroadcastRunning ? 7 : 6
+        let heartbeatFresh = heartbeatAge > -5 && heartbeatAge < freshLimit
+        let alive = running && (heartbeatFresh || sideEvidenceFresh)
+
+        if isCheckingBroadcast { isCheckingBroadcast = false }
+
+        // 心跳文案 0.5 秒发布一次即可（状态判定本身每次都做）。
         if now.timeIntervalSince(lastHeartbeatPublishAt) >= 0.5 {
             lastHeartbeatPublishAt = now
             if alive {
-                heartbeatText = "共享已连接（心跳 \(Int(heartbeatAge)) 秒前）"
+                heartbeatText = "共享已连接（心跳 \(max(0, Int(heartbeatAge))) 秒前）"
             } else if running {
                 heartbeatText = "共享标记开着但心跳断了（\(heartbeatAge < 0 ? "无心跳" : "\(Int(heartbeatAge)) 秒前")）"
+            } else if defaults == nil {
+                heartbeatText = "共享容器拿不到（看诊断行）"
             } else {
                 heartbeatText = "共享未连接"
             }
@@ -459,7 +539,9 @@ final class TranscriptionEngine: ObservableObject {
                 broadcastAliveSince = now
                 lastAudibleAt = nil
                 warnedNoAudio = false
-                statusText = "共享已连接，正在听直播声音"
+                statusText = isRunning
+                    ? "共享已连接，正在听直播声音"
+                    : "共享已开始，点「重新开始」听声音"
                 // 共享刚开始，环里可能有旧声音，跳到最新；自动模式重新探测。
                 ring?.skipToLatest()
                 if isAutoMode {
@@ -470,7 +552,7 @@ final class TranscriptionEngine: ObservableObject {
                 }
             } else {
                 broadcastAliveSince = nil
-                statusText = "等屏幕共享开始：点下面蓝色大按钮"
+                statusText = "共享停了，点大按钮重新开始共享"
             }
         }
     }
