@@ -1,0 +1,43 @@
+# 备选免费云编译：Codemagic（免费档有每月构建分钟数，以官网为准）。
+# 同样只产出「未签名」ipa，不能直接装到 iPhone，装机仍需签名
+# （免费 Apple ID 个人签名 7 天，或付费开发者账号）。
+# 用法：在 codemagic.io 连接装有本工程的 Git 仓库，选 ios-unsigned 工作流手动构建，
+# 跑完在构建详情页下载 TikTokLiveTranslate-unsigned.ipa。
+workflows:
+  ios-unsigned:
+    name: iOS unsigned build
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      # 需要 Xcode 26 / iOS 26 SDK；若 latest 不是 26+，改成平台提供的 26.x 版本号
+      xcode: latest
+    scripts:
+      - name: 打印 Xcode 版本
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: 不签名编译（主 App，含内嵌 Broadcast 扩展）
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project TikTokLiveTranslate.xcodeproj \
+            -target TikTokLiveTranslate \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+      - name: 打包未签名 ipa
+        script: |
+          APP_PATH="build/Build/Products/Release-iphoneos/TikTokLiveTranslate.app"
+          test -d "$APP_PATH"
+          ls -la "$APP_PATH/PlugIns" || echo "警告：未找到 PlugIns 目录，扩展可能没内嵌"
+          rm -rf Payload TikTokLiveTranslate-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr TikTokLiveTranslate-unsigned.ipa Payload
+          ls -lh TikTokLiveTranslate-unsigned.ipa
+    artifacts:
+      - TikTokLiveTranslate-unsigned.ipa
