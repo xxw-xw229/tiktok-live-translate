@@ -28,6 +28,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
+            ZStack(alignment: .bottomTrailing) {
             ScrollView {
                 VStack(spacing: 16) {
                     statusCard
@@ -49,6 +50,21 @@ struct ContentView: View {
                     diagnostics
                 }
                 .padding()
+            }
+            // 画中画源窗必须常驻可见：原来埋在滚动区中段，
+            // 点蓝色共享按钮时它多半已滚出屏幕，系统判源层不在屏上，
+            // 启动直接失败（1.1 真机 Failed to start）。固定右下角
+            // 小窗既是源层，也能当字幕预览看。
+            PiPSourceView(pip: pip)
+                .frame(width: 168, height: 95)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.25), lineWidth: 1)
+                )
+                .shadow(radius: 6)
+                .padding(.trailing, 12)
+                .padding(.bottom, 12)
             }
             .navigationTitle("直播翻译")
         }
@@ -296,9 +312,14 @@ struct ContentView: View {
     }
 
     private func openTikTokAfterDelay() {
-        // 等字幕窗先飘出来（约 1.2 秒）再跳走，确保跳走前窗已启动。
+        // 必须在前台先把字幕窗启动占位再跳 TikTok：切后台后手动
+        // 启动会被系统拒。等窗飘出再跳，最多等 4 秒（等不到也跳，
+        // 回来点「飘出字幕窗」可恢复，诊断行会写失败原因）。
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            for _ in 0..<16 {
+                if pip.isActive { break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             guard engine.isBroadcastRunning else { return }
             openTikTok()
         }
@@ -329,9 +350,9 @@ struct ContentView: View {
             Text("中文字幕")
                 .font(.headline)
             ZStack {
-                PiPSourceView(pip: pip)
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(red: 0.05, green: 0.05, blue: 0.08))
                     .frame(height: 190)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
                 VStack(spacing: 8) {
                     Text(engine.translatedText)
                         .font(.title3.bold())
@@ -588,6 +609,9 @@ struct ContentView: View {
                 Spacer()
             }
             Text("\(engine.heartbeatText) · \(engine.recognitionStateText) · \(pip.stateText)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("\(pip.possibleText) · \(pip.audioSessionText)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("\(engine.languagePackText) · \(SharedConfig.diagnosticText)")

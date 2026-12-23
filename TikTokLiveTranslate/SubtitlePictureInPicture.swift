@@ -67,6 +67,17 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var currentOriginal = ""
     private var currentTranslated = "正在听…"
     private var startRetryCount = 0
+    /// 是否有一次启动请求还没成功（失败后靠它继续重试，
+    /// 不再靠 stateText 前缀判断——delegate 失败回调会覆盖 stateText）。
+    private var pendingStart = false
+    private var retryTask: Task<Void, Never>?
+    private var possibleObservation: NSKeyValueObservation?
+    /// 最近一次启动失败的错误原文（domain+code），诊断行显示。
+    private var lastStartError = ""
+    /// 音频会话诊断：类别 + 激活是否成功，诊断行显示。
+    @Published private(set) var audioSessionText = "音频会话未激活"
+    /// 帧时间戳必须单调递增，记上一个防系统判不可播放。
+    private var lastFramePTS = CMTime.invalid
     private var cachedFrameKey: String?
     private var cachedPixelBuffer: CVPixelBuffer?
 
@@ -100,7 +111,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     func attach(to view: UIView) {
         if displayLayer.superlayer !== view.layer {
             displayLayer.removeFromSuperlayer()
-            displayLayer.frame = view.bounds
+            // makeUIView 时 view 尺寸常为零，零尺寸源层会让
+            // isPictureInPicturePossible 一直为 false、启动直接失败。
+            displayLayer.frame = view.bounds.isEmpty
+                ? CGRect(x: 0, y: 0, width: 160, height: 90)
+                : view.bounds
             view.layer.addSublayer(displayLayer)
         }
         prepareController()
@@ -108,6 +123,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     }
 
     func layout(in view: UIView) {
+        guard !view.bounds.isEmpty else { return }
         displayLayer.frame = view.bounds
     }
 
@@ -127,47 +143,99 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.requiresLinearPlayback = false
         pipController = controller
+        // possible 一变 true（源层可见、帧就绪、别的画中画让位），
+        // 有待启动请求就立刻启动，不用干等重试定时器。
+        possibleObservation = controller.observe(
+            \.isPictureInPicturePossible, options: [.new]
+        ) { [weak self] _, change in
+            guard change.newValue == true else { return }
+            Task { @MainActor in
+                guard let self, self.pendingStart, !self.isActive else { return }
+                self.attemptStart()
+            }
+        }
     }
 
-    /// 启动字幕窗：先激活音频会话、喂占位帧，再启动；失败自动重试。
+    /// 诊断：系统现在允不允许启动（源层可见+有帧+没被别的画中画占位）。
+    var possibleText: String {
+        guard let pipController else { return "画中画控制器未建" }
+        return pipController.isPictureInPicturePossible
+            ? "系统允许启动"
+            : "系统暂不允许启动（源窗没露出来，或 TikTok 小窗占着位）"
+    }
+
+    /// 启动字幕窗。顺序很关键（1.1 真机失败教训）：
+    /// 共享后必须在前台先把字幕窗启动占位，再跳 TikTok；
+    /// 切后台后再手动 start 会被系统拒（scene 不是前台活跃，
+    /// AVKitErrorDomain -1001），后台只能靠 canStartAutomatically。
+    /// TikTok 自己的小窗飘着时系统只有一个画中画位，我们启动必失败，
+    /// 所以失败要隔 1 秒重试并明示关掉 TikTok 小窗。
     func start() {
         guard isSupported else {
             stateText = "这台手机不支持画中画字幕窗"
             return
         }
-        activateAudioSession()
-        prepareController()
-        enqueueFrame()
+        pendingStart = true
+        startRetryCount = 0
+        lastStartError = ""
         startHeartbeat()
         if isActive {
+            pendingStart = false
             stateText = "字幕窗已飘出"
             return
         }
+        attemptStart()
+    }
+
+    /// 真正尝试启动一次：音频会话激活、喂几帧静态帧、查 possible
+    /// 和前台状态，都满足才 start；不满足隔 1 秒重试（最多约 20 次，
+    /// 覆盖关 TikTok 小窗、共享弹窗刚关 scene 还没活跃等情况）。
+    private func attemptStart() {
+        guard pendingStart, !isActive else { return }
+        activateAudioSession()
+        prepareController()
+        // 先喂几帧，系统确认源层在“播放”才肯启动。
+        enqueueFrame()
+        enqueueFrame()
+        enqueueFrame()
+
+        let foreground = UIApplication.shared.applicationState == .active
+        let possible = pipController?.isPictureInPicturePossible ?? false
+        guard foreground, possible else {
+            let reason = !foreground
+                ? "软件不在前台"
+                : "系统暂不允许（TikTok 小窗可能占着位，关掉它）"
+            stateText = "字幕窗启动中…（\(reason)）\(lastStartError.isEmpty ? "" : " 上次失败：\(lastStartError)")"
+            scheduleStartRetry()
+            return
+        }
         stateText = "字幕窗启动中…"
-        startRetryCount = 0
         pipController?.startPictureInPicture()
         scheduleStartRetry()
     }
 
-    /// 启动后 1.5 秒还没飘出来就重试，最多 3 次，原因留在 stateText。
+    /// 1 秒后还没飘出来就重试。判断只看 pendingStart/isActive，
+    /// 不看 stateText（delegate 失败回调会覆盖它，1.1 就是这样失效的）。
     private func scheduleStartRetry() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, !self.isActive else { return }
-            if self.startRetryCount < 3 {
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, self.pendingStart, !self.isActive,
+                  !Task.isCancelled else { return }
+            if self.startRetryCount < 20 {
                 self.startRetryCount += 1
-                self.stateText = "字幕窗启动中…（重试 \(self.startRetryCount)/3）"
-                self.activateAudioSession()
-                self.enqueueFrame()
-                self.pipController?.startPictureInPicture()
-                self.scheduleStartRetry()
-            } else if self.stateText.hasPrefix("字幕窗启动中") {
-                self.stateText = "字幕窗没飘出来：点「飘出字幕窗」再试，或检查设置里画中画开关"
+                self.attemptStart()
+            } else {
+                self.pendingStart = false
+                self.stateText = "字幕窗没飘出来\(self.lastStartError.isEmpty ? "" : "（\(self.lastStartError)）")：关掉 TikTok 的小窗，点「飘出字幕窗」再试；还不行检查设置里画中画开关"
             }
         }
     }
 
     func stop() {
+        pendingStart = false
+        retryTask?.cancel()
+        retryTask = nil
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pipController?.stopPictureInPicture()
@@ -178,8 +246,16 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     private func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
+        do {
+            // 画中画要求 playback 类别且已激活；mixWithOthers 保证
+            // 不打断 TikTok 声音。激活结果记进诊断，失败一眼能看到。
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            audioSessionText = "音频会话 playback 已激活"
+        } catch {
+            let nsError = error as NSError
+            audioSessionText = "音频会话激活失败（\(nsError.domain) \(nsError.code)）"
+        }
     }
 
     /// 新字幕到了就立刻刷一帧。
@@ -232,10 +308,16 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         )
         guard let formatDescription else { return }
 
-        // 时间戳用主机时钟，和 timebase 同源对齐。
+        // 时间戳用主机时钟，和 timebase 同源对齐；且必须单调递增，
+        // 同一时刻连喂几帧时间戳相同会被系统判不可播放。
+        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        if lastFramePTS.isValid, CMTimeCompare(pts, lastFramePTS) <= 0 {
+            pts = CMTimeAdd(lastFramePTS, CMTime(value: 1, timescale: 30))
+        }
+        lastFramePTS = pts
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 1),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?
@@ -249,7 +331,13 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         guard status == noErr, let sampleBuffer else { return }
 
         if displayLayer.status == .failed {
+            // 层进 failed 后不重置喂什么都白喂，flush 并清掉旧帧。
             displayLayer.flush()
+            displayLayer.flushAndRemoveImage()
+            if let error = displayLayer.error {
+                let nsError = error as NSError
+                lastStartError = "显示层失败 \(nsError.domain) \(nsError.code)"
+            }
         }
         displayLayer.enqueue(sampleBuffer)
     }
@@ -261,6 +349,8 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
     ) {
         Task { @MainActor in
             self.isActive = true
+            self.pendingStart = false
+            self.retryTask?.cancel()
             self.stateText = "字幕窗已飘出"
         }
     }
@@ -269,8 +359,12 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController
     ) {
         Task { @MainActor in
+            // 被 TikTok 小窗顶掉或手动关掉都要明示，给一键恢复入口。
+            let wasActive = self.isActive
             self.isActive = false
-            self.stateText = "字幕窗已关闭，点「飘出字幕窗」重新打开"
+            if wasActive {
+                self.stateText = "字幕窗被关了（可能被 TikTok 小窗顶掉），点「飘出字幕窗」恢复"
+            }
         }
     }
 
@@ -278,10 +372,17 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
-        let message = error.localizedDescription
+        let nsError = error as NSError
+        let detail = "\(nsError.domain) \(nsError.code)：\(nsError.localizedDescription)"
         Task { @MainActor in
             self.isActive = false
-            self.stateText = "字幕窗启动失败：\(message)"
+            self.lastStartError = detail
+            // 不清 pendingStart：重试链继续（隔 1 秒），
+            // 常见原因是 TikTok 小窗占位，关掉后重试就能成。
+            self.stateText = "字幕窗启动失败（\(detail)），重试中…关掉 TikTok 小窗试试"
+            if self.pendingStart {
+                self.scheduleStartRetry()
+            }
         }
     }
 }

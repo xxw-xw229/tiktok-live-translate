@@ -42,7 +42,9 @@ final class TranscriptionEngine: ObservableObject {
     var sourceLanguage: SourceLanguage = .fallback {
         didSet {
             SharedConfig.sharedDefaults?.set(sourceLanguage.id, forKey: SharedConfig.sourceLanguageKey)
-            useOnDeviceRecognition = true
+            // 只有真的换了语言才重置本机识别尝试。界面 onAppear 每次都会
+            // 赋同一个值，原来无条件重置会把已确认的回退又切回本机强制。
+            guard oldValue.id != sourceLanguage.id else { return }
             if isRunning { restartRecognition() }
         }
     }
@@ -56,10 +58,19 @@ final class TranscriptionEngine: ObservableObject {
     private var lastTranslatedSource = ""
     private var lastTranslateAt = Date.distantPast
     private var translateTask: Task<Void, Never>?
-    /// 本机识别模型没下好时强制本机会直接报错；出错一次就关掉本机强制，
-    /// 让系统自己选（可能走云端），保证先有字幕。
-    private var useOnDeviceRecognition = true
+    /// 1.2 起默认不强制本机识别：模型没下好时强制本机直接报错、
+    /// 不回退云端，是 1.1「识别出错重启中」的最疑似根因。
+    /// 先让系统自己选（本机模型就绪走本机，否则走云端），先保证有字幕；
+    /// 验证通了以后再考虑恢复本机优先。
+    private var useOnDeviceRecognition = false
     private var lastRecognitionRestartAt = Date.distantPast
+    /// 识别任务代次：重启后旧任务的取消/错误回调还会晚到，
+    /// 不隔离的话旧回调会把刚启动的新任务又重启掉，连环重启永远出不了字。
+    private var recognitionGeneration = 0
+    /// 识别重启间隙（旧任务取消、新任务未建好）先攒着的音频，
+    /// 新任务建好立刻喂进去，重启不丢话。最多攒约 3 秒，超了丢最旧。
+    private var pendingSamples: [Int16] = []
+    private let maxPendingSamples = 48_000
     private var broadcastAliveSince: Date?
     private var lastAudibleAt: Date?
     private var lastDiagnosticAt = Date.distantPast
@@ -107,6 +118,8 @@ final class TranscriptionEngine: ObservableObject {
         pumpTimer?.invalidate()
         pumpTimer = nil
         stopRecognition()
+        recognitionGeneration += 1
+        pendingSamples = []
         translateTask?.cancel()
         audioLevel = 0
         recognitionStateText = "识别已停止"
@@ -164,10 +177,18 @@ final class TranscriptionEngine: ObservableObject {
         }
         checkNoAudioWarning()
 
-        if Date().timeIntervalSince(recognitionStartedAt) > maxRecognitionSeconds {
+        if recognitionRequest != nil,
+           Date().timeIntervalSince(recognitionStartedAt) > maxRecognitionSeconds {
             restartRecognition()
         }
-        guard let request = recognitionRequest else { return }
+        // 识别请求还没建好（重启间隙）时音频先攒着，不丢。
+        guard let request = recognitionRequest else {
+            pendingSamples.append(contentsOf: samples)
+            if pendingSamples.count > maxPendingSamples {
+                pendingSamples.removeFirst(pendingSamples.count - maxPendingSamples)
+            }
+            return
+        }
         guard let buffer = makePCMBuffer(from: samples) else { return }
         request.append(buffer)
     }
@@ -193,23 +214,25 @@ final class TranscriptionEngine: ObservableObject {
         statusText = "共享开着但 15 秒没听到声音：确认 TikTok 直播有声音、没静音，再不行停掉共享重开一次"
     }
 
+    /// 环里是 Int16，喂识别器前转 Float32（Speech 官方示例和麦克风
+    /// tap 都是 Float32；Int16 本身不一定报错，但转掉排除一个变量）。
+    /// 顺带 1.5 倍增益帮主播声音偏小时识别，削顶钳在 ±1。
     private func makePCMBuffer(from samples: [Int16]) -> AVAudioPCMBuffer? {
         guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
+            commonFormat: .pcmFormatFloat32,
             sampleRate: SharedConfig.sampleRate,
             channels: 1,
-            interleaved: true
+            interleaved: false
         ) else { return nil }
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: format,
             frameCapacity: AVAudioFrameCount(samples.count)
         ) else { return nil }
         buffer.frameLength = AVAudioFrameCount(samples.count)
-        if let channel = buffer.int16ChannelData?[0] {
-            samples.withUnsafeBufferPointer { src in
-                if let base = src.baseAddress {
-                    channel.update(from: base, count: samples.count)
-                }
+        if let channel = buffer.floatChannelData?[0] {
+            for index in samples.indices {
+                let value = Float(samples[index]) / 32768.0 * 1.5
+                channel[index] = max(-1.0, min(1.0, value))
             }
         }
         return buffer
@@ -256,26 +279,35 @@ final class TranscriptionEngine: ObservableObject {
 
     private func startRecognition() {
         stopRecognition()
+        recognitionGeneration += 1
+        let generation = recognitionGeneration
         recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLanguage.id))
         guard let recognizer, recognizer.isAvailable else {
-            recognitionStateText = "识别不可用（\(sourceLanguage.displayName)）"
+            recognitionStateText = "识别不可用（\(sourceLanguage.displayName) \(sourceLanguage.id)）"
             statusText = "这个语言的识别暂时不可用，换个语言或等语言包下好"
             return
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // 优先本机识别：快、不上传。但本机模型没下好时强制本机会直接报错，
-        // 出错后 useOnDeviceRecognition 会被关掉，改让系统自己选。
+        // 直播是连续说话，用听写模式而不是短句搜索模式。
+        request.taskHint = .dictation
+        // 1.2 默认不强制本机（见 useOnDeviceRecognition 说明），
+        // 让系统自己选本机或云端。
         if useOnDeviceRecognition, recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
         recognitionRequest = request
         recognitionStartedAt = Date()
-        recognitionStateText = useOnDeviceRecognition ? "识别中（本机）" : "识别中"
+        recognitionStateText = useOnDeviceRecognition
+            ? "识别中（本机 \(sourceLanguage.id)）"
+            : "识别中（系统自动选 \(sourceLanguage.id)）"
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
-                guard let self, self.isRunning else { return }
+                // 旧任务的晚到回调（取消/错误）一律忽略，
+                // 否则会把刚启动的新任务又重启掉，连环重启出不了字。
+                guard let self, self.isRunning,
+                      generation == self.recognitionGeneration else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     self.handleRecognized(text, isFinal: result.isFinal)
@@ -284,17 +316,54 @@ final class TranscriptionEngine: ObservableObject {
                         return
                     }
                 }
-                if error != nil {
-                    // 本机模型没就绪是最常见原因：先关掉本机强制再重启。
-                    if self.useOnDeviceRecognition {
-                        self.useOnDeviceRecognition = false
-                        self.recognitionStateText = "本机识别没就绪，改系统自动选"
-                    } else {
-                        self.recognitionStateText = "识别出错，重启中"
-                    }
-                    self.restartRecognitionThrottled()
+                if let error {
+                    self.handleRecognitionError(error as NSError)
                 }
             }
+        }
+
+        // 重启间隙攒下的音频立刻喂给新任务，不丢话。
+        if !pendingSamples.isEmpty {
+            let pending = pendingSamples
+            pendingSamples = []
+            if let buffer = makePCMBuffer(from: pending) {
+                request.append(buffer)
+            }
+        }
+    }
+
+    /// 识别错误分类处理。诊断行必须带 domain+code 原文，
+    /// 1.1 只显示「识别出错」真机上根本定位不了。
+    /// 常见码（Apple 文档/社区一致口径）：
+    /// - kAFAssistantErrorDomain 1110：没识别到说话（静音/噪音），
+    ///   不是故障，快速重启继续听，不误报出错、不切本机设置；
+    /// - kLSRErrorDomain 102：本机识别资源没装好，关本机强制；
+    /// - kLSRErrorDomain 201：Siri/听写被关，明示去设置，慢速重试；
+    /// - kLSRErrorDomain 301：请求被取消（多半是自己重启），忽略；
+    /// - kAFAssistantErrorDomain 1100：上一个实例还没结束，退避久一点；
+    /// - 203/1101/1107：识别连接失败/中断，退避重启。
+    private func handleRecognitionError(_ error: NSError) {
+        let tag = "\(error.domain) \(error.code)"
+        switch (error.domain, error.code) {
+        case (_, 1110):
+            recognitionStateText = "正在听（暂时没识别到说话，\(tag)）"
+            restartRecognitionThrottled(delay: 0.3)
+        case (_, 301):
+            // 自己取消的，不重启、不报错。
+            return
+        case (_, 102), (_, 300):
+            useOnDeviceRecognition = false
+            recognitionStateText = "本机识别资源没就绪，改系统自动选（\(tag)）"
+            restartRecognitionThrottled(delay: 0.5)
+        case (_, 201):
+            recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
+            restartRecognitionThrottled(delay: 5)
+        case (_, 1100):
+            recognitionStateText = "识别重启中（上一个还没结束，\(tag)）"
+            restartRecognitionThrottled(delay: 1.5)
+        default:
+            recognitionStateText = "识别出错，重启中（\(tag)）"
+            restartRecognitionThrottled(delay: 1)
         }
     }
 
@@ -304,18 +373,20 @@ final class TranscriptionEngine: ObservableObject {
         startRecognition()
     }
 
-    /// 出错重启限流，避免错误连环触发时疯狂重启。
-    private func restartRecognitionThrottled() {
+    /// 出错重启退避：距上次重启太近就等够 delay 再重启，
+    /// 避免错误连环触发时疯狂重启（还会撞 1100 上一个还没结束）。
+    /// 等待期间音频由 pump 攒进 pendingSamples，不丢。
+    private func restartRecognitionThrottled(delay: TimeInterval) {
         guard isRunning else { return }
+        // 先停掉出错的任务，pump 才会把音频攒起来而不是喂给死请求。
+        stopRecognition()
+        recognitionGeneration += 1
         let elapsed = Date().timeIntervalSince(lastRecognitionRestartAt)
-        if elapsed >= 1 {
-            restartRecognition()
-        } else {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, self.isRunning else { return }
-                self.restartRecognition()
-            }
+        let wait = max(delay, 1 - elapsed)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, self.isRunning, self.recognitionRequest == nil else { return }
+            self.restartRecognition()
         }
     }
 
