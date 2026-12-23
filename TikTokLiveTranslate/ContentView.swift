@@ -82,8 +82,8 @@ struct ContentView: View {
                 // 小窗既是源层，也能当字幕预览看。
                 PiPSourceView(pip: pip)
                     .frame(
-                        width: pip.windowSize.sourceViewSize.width,
-                        height: pip.windowSize.sourceViewSize.height
+                        width: pip.sourceViewSize.width,
+                        height: pip.sourceViewSize.height
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
@@ -706,14 +706,62 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 10) {
                 settingLabel(
                     "字幕窗大小",
-                    "选小一点更不挡画面；飘在 TikTok 上还能双指捏合缩放，想多小就多小"
+                    "四档快捷选，或下面两个滑杆自己调长宽高；飘在 TikTok 上还能双指捏合缩放，想多小就多小"
                 )
-                Picker("字幕窗大小", selection: $pip.windowSize) {
+                Picker(
+                    "字幕窗大小",
+                    selection: Binding(
+                        get: { pip.windowSize },
+                        set: { pip.selectWindowPreset($0) }
+                    )
+                ) {
                     ForEach(SubtitleWindowSize.allCases) { size in
                         Text(size.rawValue).tag(size)
                     }
                 }
                 .pickerStyle(.segmented)
+                // 自定义长宽高：两个滑杆独立连续调整，停手约0.5秒生效。
+                HStack(spacing: 10) {
+                    Text("小窗宽度")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white)
+                        .frame(width: 56, alignment: .leading)
+                    Slider(value: $pip.windowWidth, in: 480...900, step: 10)
+                    Text("\(Int(pip.windowWidth))")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textTertiary)
+                        .frame(width: 36, alignment: .trailing)
+                }
+                HStack(spacing: 10) {
+                    Text("小窗高度")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white)
+                        .frame(width: 56, alignment: .leading)
+                    Slider(value: $pip.windowHeight, in: 240...900, step: 10)
+                    Text("\(Int(pip.windowHeight))")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textTertiary)
+                        .frame(width: 36, alignment: .trailing)
+                }
+                // 比例预览：矩形按当前宽高比缩放，下面标尺寸。
+                HStack(spacing: 12) {
+                    let target = pip.targetFrameSize
+                    let previewScale = min(150 / target.width, 84 / target.height)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Theme.accent.opacity(0.6), lineWidth: 1)
+                        )
+                        .frame(
+                            width: max(36, target.width * previewScale),
+                            height: max(22, target.height * previewScale)
+                        )
+                    Text(pip.windowSizeText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textTertiary)
+                    Spacer()
+                }
             }
             rowDivider
             HStack {

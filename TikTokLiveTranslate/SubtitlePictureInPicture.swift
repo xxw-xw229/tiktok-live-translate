@@ -130,7 +130,81 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         didSet {
             guard windowSize != oldValue else { return }
             UserDefaults.standard.set(windowSize.rawValue, forKey: "settings.subtitleWindowSize")
+            if !isCustomWindowSize { applyWindowSize() }
+        }
+    }
+    /// 自定义小窗宽高（帧像素）：设置里两个滑杆独立连续调整，
+    /// 宽度 480~900、高度 240~900。滑杆一动就切到自定义，
+    /// 停手约 0.5 秒后才真正换帧尺寸并重启小窗（防抖，
+    /// 不拖一下重启一下）。数值持久保存，下次记住。
+    @Published var windowWidth: Double {
+        didSet { customWindowSizeChanged() }
+    }
+    @Published var windowHeight: Double {
+        didSet { customWindowSizeChanged() }
+    }
+    /// 当前是不是自定义宽高（false 时用四档预设）。
+    @Published private(set) var isCustomWindowSize: Bool
+    /// 同步预设数值到滑杆时抑制自定义切换。
+    private var suppressCustomSwitch = false
+
+    /// 目标帧尺寸（滑杆/预设当前指向的尺寸，预览按它显示比例）。
+    var targetFrameSize: CGSize {
+        isCustomWindowSize
+            ? CGSize(width: windowWidth, height: windowHeight)
+            : windowSize.frameSize
+    }
+    /// 源窗预览尺寸：和目标帧同比例，装进 180x160 框内。
+    var sourceViewSize: CGSize {
+        let target = targetFrameSize
+        let scale = min(180 / target.width, 160 / target.height)
+        return CGSize(
+            width: max(60, target.width * scale),
+            height: max(36, target.height * scale)
+        )
+    }
+    /// 当前尺寸说明，设置里预览框下显示。
+    var windowSizeText: String {
+        let target = targetFrameSize
+        let name = isCustomWindowSize ? "自定义" : windowSize.rawValue
+        return "\(name) \(Int(target.width))×\(Int(target.height))"
+    }
+
+    /// 选四档预设快捷：退出自定义，滑杆数值同步到预设，立刻生效。
+    func selectWindowPreset(_ preset: SubtitleWindowSize) {
+        let wasCustom = isCustomWindowSize
+        isCustomWindowSize = false
+        UserDefaults.standard.set(false, forKey: "settings.subtitleWindowCustom")
+        suppressCustomSwitch = true
+        windowWidth = Double(preset.frameSize.width)
+        windowHeight = Double(preset.frameSize.height)
+        suppressCustomSwitch = false
+        if windowSize != preset {
+            windowSize = preset // didSet 里 applyWindowSize
+        } else if wasCustom {
             applyWindowSize()
+        }
+    }
+
+    private func customWindowSizeChanged() {
+        guard !suppressCustomSwitch else { return }
+        windowWidth = min(max(windowWidth, 480), 900)
+        windowHeight = min(max(windowHeight, 240), 900)
+        isCustomWindowSize = true
+        UserDefaults.standard.set(true, forKey: "settings.subtitleWindowCustom")
+        UserDefaults.standard.set(windowWidth, forKey: "settings.subtitleWindowWidth")
+        UserDefaults.standard.set(windowHeight, forKey: "settings.subtitleWindowHeight")
+        scheduleCustomWindowApply()
+    }
+
+    /// 滑杆防抖：停手 0.5 秒后换新帧尺寸并重启小窗换比例。
+    private func scheduleCustomWindowApply() {
+        customApplyTask?.cancel()
+        customApplyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.customApplyTask = nil
+            self.applyWindowSize()
         }
     }
     /// 字幕窗角落显示的语言标签，如「自动→中文」「已锁定英文→中文」。
@@ -174,8 +248,19 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var lastEnqueueDate = Date.distantPast
     private var trailingEnqueueTask: Task<Void, Never>?
 
-    /// 字幕帧尺寸随大小档位变（中档 720x432）。
-    private var frameSize: CGSize { windowSize.frameSize }
+    /// 已生效的字幕帧尺寸。滑杆拖动时先只改目标尺寸，
+    /// 防抖到期 applyWindowSize 才把 applied 切过去，
+    /// 避免缓冲池和帧尺寸对不上。
+    private var appliedFrameSize: CGSize
+    private var frameSize: CGSize { appliedFrameSize }
+    private var customApplyTask: Task<Void, Never>?
+    /// 帧内字号缩放：预设用档位系数，自定义按面积比开方，
+    /// 窄矮窗字小一点塞得下，宽高窗字更大，上下限防极端。
+    private var frameFontScale: CGFloat {
+        if !isCustomWindowSize { return windowSize.fontScale }
+        let ratio = (appliedFrameSize.width * appliedFrameSize.height) / (720 * 432)
+        return min(max(sqrt(ratio), 0.72), 1.3)
+    }
     /// 改档自动重启小窗的延迟任务；停止翻译时取消，免得关了又飘出来。
     private var resizeRestartTask: Task<Void, Never>?
 
@@ -184,7 +269,19 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         fontSize = SubtitleFontSize(rawValue: savedSize ?? "") ?? .medium
         bilingual = UserDefaults.standard.object(forKey: "settings.bilingual") as? Bool ?? true
         let savedWindow = UserDefaults.standard.string(forKey: "settings.subtitleWindowSize")
-        windowSize = SubtitleWindowSize(rawValue: savedWindow ?? "") ?? .medium
+        let preset = SubtitleWindowSize(rawValue: savedWindow ?? "") ?? .medium
+        windowSize = preset
+        let savedWidth = UserDefaults.standard.object(
+            forKey: "settings.subtitleWindowWidth") as? Double
+        let savedHeight = UserDefaults.standard.object(
+            forKey: "settings.subtitleWindowHeight") as? Double
+        windowWidth = min(max(savedWidth ?? Double(preset.frameSize.width), 480), 900)
+        windowHeight = min(max(savedHeight ?? Double(preset.frameSize.height), 240), 900)
+        isCustomWindowSize = UserDefaults.standard.bool(
+            forKey: "settings.subtitleWindowCustom")
+        appliedFrameSize = isCustomWindowSize
+            ? CGSize(width: windowWidth, height: windowHeight)
+            : preset.frameSize
         super.init()
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1).cgColor
@@ -250,7 +347,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             // makeUIView 时 view 尺寸常为零，零尺寸源层会让
             // isPictureInPicturePossible 一直为 false、启动直接失败。
             displayLayer.frame = view.bounds.isEmpty
-                ? CGRect(origin: .zero, size: windowSize.sourceViewSize)
+                ? CGRect(origin: .zero, size: sourceViewSize)
                 : view.bounds
             view.layer.addSublayer(displayLayer)
         }
@@ -381,6 +478,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 立刻跟随，重启最稳）。重启走正常 start 链路，
     /// 停止翻译会取消这个任务，不会关了又自己飘出来。
     private func applyWindowSize() {
+        appliedFrameSize = targetFrameSize
         makePixelBufferPool()
         enqueueFrame(force: true)
         guard isActive,
@@ -397,6 +495,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     }
 
     func stop() {
+        customApplyTask?.cancel()
+        customApplyTask = nil
         resizeRestartTask?.cancel()
         resizeRestartTask = nil
         pendingStart = false
@@ -519,7 +619,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             screenLines: currentScreenLines,
             languageLabel: languageLabel,
             fontSize: fontSize,
-            windowSize: windowSize,
+            fontScale: frameFontScale,
             size: frameSize,
             pool: pixelBufferPool
         ) else {
@@ -704,7 +804,7 @@ enum SubtitleRenderer {
         screenLines: [String],
         languageLabel: String,
         fontSize: SubtitleFontSize,
-        windowSize: SubtitleWindowSize,
+        fontScale: CGFloat,
         size: CGSize,
         pool: CVPixelBufferPool?
     ) -> CVPixelBuffer? {
@@ -759,11 +859,12 @@ enum SubtitleRenderer {
         UIColor(white: 1, alpha: 0.10).setFill()
         UIBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: 1)).fill()
 
-        let padding: CGFloat = 28
+        // 窄窗边距收一点，给文字多留宽度。
+        let padding: CGFloat = min(28, max(16, size.width * 0.04))
         let textWidth = size.width - padding * 2
-        // 布局随窗高缩放（中档 432 为基准 1.0），字号随档位缩放。
-        let layoutScale = size.height / 432
-        let fontScale = windowSize.fontScale
+        // 布局随窗高缩放（中档 432 为基准 1.0），极端高矮钳住，
+        // 免得标签区被压没或撑太开；字号缩放由调用方按面积给。
+        let layoutScale = min(max(size.height / 432, 0.55), 1.6)
 
         // 上区标签「主播说的话」左对齐，语言标签靠右，都是小字灰色。
         // 一眼分清：大字是主播说的话，下区小字才是屏幕评论。
@@ -795,12 +896,19 @@ enum SubtitleRenderer {
         // 144 给分隔线+标签+评论（每条最多 2 行、最多 2 条）。
         // 全部换行完整显示：长句先自动缩小字号，实在超长显示尾部，
         // 绝不省略号截断（build7 真机中文一行截断的修法）。
-        let originalHeight: CGFloat = original.isEmpty ? 0 : 56 * layoutScale
+        // 窄窗原文换行更多，给高一点；太矮时原文区让位给中文。
+        let originalBase: CGFloat = size.width < 560 ? 72 : 56
+        let originalHeight: CGFloat = original.isEmpty
+            ? 0 : originalBase * min(layoutScale, 1)
         let translatedY: CGFloat = 44 * layoutScale + originalHeight
             + (original.isEmpty ? 0 : 4 * layoutScale)
         // 评论区随窗高缩放但设上下限：小档别挤没、大档别占太满。
+        // 太矮（<340）优先保中文区：评论区压到约三成高、只显示 1 条。
         let commentAreaHeight: CGFloat = hasScreen
-            ? min(max(144 * layoutScale, 110), 210) : 0
+            ? (size.height < 340
+                ? min(88, max(58, size.height * 0.30))
+                : min(max(144 * layoutScale, 110), 210))
+            : 0
         let translatedHeight = size.height - translatedY - commentAreaHeight
             - (hasScreen ? 12 : 16) * layoutScale
 
@@ -809,7 +917,8 @@ enum SubtitleRenderer {
         if !original.isEmpty {
             let fitted = fitText(
                 original, baseSize: 21 * fontScale, minSize: 17 * fontScale,
-                weight: .regular, width: textWidth, maxLines: 2,
+                weight: .regular, width: textWidth,
+                maxLines: size.width < 560 ? 3 : 2,
                 maxHeight: originalHeight, lineSpacing: 3 * fontScale
             )
             let originalStyle = NSMutableParagraphStyle()
@@ -841,7 +950,8 @@ enum SubtitleRenderer {
             translated,
             baseSize: fontSize.translatedPointSize * fontScale,
             minSize: 30 * fontScale, weight: .semibold, width: textWidth,
-            maxLines: 3, maxHeight: translatedHeight,
+            maxLines: size.width < 560 ? 4 : 3,
+            maxHeight: max(translatedHeight, 40),
             lineSpacing: 5 * fontScale
         )
         let translatedStyle = NSMutableParagraphStyle()
@@ -882,8 +992,8 @@ enum SubtitleRenderer {
                 at: CGPoint(x: padding, y: dividerY + 8 * layoutScale),
                 withAttributes: tagAttrs
             )
-            let lines = Array(screenLines.prefix(2))
-            let commentsY = dividerY + 36 * layoutScale
+            let lines = Array(screenLines.prefix(size.height < 340 ? 1 : 2))
+            let commentsY = dividerY + max(24, 36 * layoutScale)
             let commentsHeight = size.height - commentsY - 10 * layoutScale
             let perLineHeight = lines.count > 1
                 ? (commentsHeight - 4) / 2

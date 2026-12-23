@@ -516,12 +516,13 @@ final class TranscriptionEngine: ObservableObject {
         }
     }
 
-    /// 屏蔽判定（保守，防误杀主播说话）：
-    /// - 歌唱置信度 >0.7：歌词不翻译，算纯音乐窗口；
-    /// - 音乐置信度 >0.7 且声音分类不像说话、且最近 1.5 秒没有
-    ///   可信识别词：算纯音乐窗口（背景音乐+说话不屏蔽）；
-    /// - 连中 2 个窗口（约 1 秒）才真正屏蔽；
-    /// - 音乐和歌唱都降到 0.5 以下立刻解除。
+    /// 屏蔽判定（说话永远优先，宁可漏一句歌词不可挡说话）：
+    /// - 最近 1.5 秒有可信识别词：无论音乐/歌唱置信度多高都不
+    ///   屏蔽，且立刻解除已有屏蔽（背景音乐下说话照常翻译）；
+    /// - 纯音乐窗口：音乐或歌唱 >0.7、声音分类不像说话
+    ///   （speech <0.5）、且最近 1.5 秒无可信识别词，三者全满足；
+    /// - 连中 2 个纯音乐窗口（约 1 秒）才真正屏蔽；
+    /// - 音乐和歌唱都降到 0.5 以下也解除。
     /// 主播开口的快速恢复在 handleResult 里，不等分类窗口。
     private func handleMusicClassification(music: Double, singing: Double,
                                            speech: Double) {
@@ -530,8 +531,12 @@ final class TranscriptionEngine: ObservableObject {
         lastSingingConfidence = singing
         lastSpeechSoundConfidence = speech
         let spokeRecently = Date().timeIntervalSince(lastConfidentSpeechAt) < 1.5
-        let pureMusic = singing > 0.7
-            || (music > 0.7 && speech < 0.5 && !spokeRecently)
+        if spokeRecently {
+            musicCandidateWindows = 0
+            setMusicShielded(false)
+            return
+        }
+        let pureMusic = (music > 0.7 || singing > 0.7) && speech < 0.5
         if pureMusic {
             musicCandidateWindows += 1
             if musicCandidateWindows >= 2 {
@@ -715,11 +720,6 @@ final class TranscriptionEngine: ObservableObject {
                     "selamat datang", "hadiah", "bunga ros", "komen",
                     "kongsi", "suka", "jom", "halo semua",
                     "sayang korang", "semangat"]
-        case "fil-PH":
-            return ["TikTok", "live", "follow niyo ako", "salamat",
-                    "welcome", "regalo", "rosas", "comment", "share",
-                    "like", "tara na", "kamusta kayo", "mahal ko kayo",
-                    "laban"]
         case "pt-BR":
             return ["TikTok", "ao vivo", "me segue", "obrigado gente",
                     "bem-vindos", "presente", "rosa", "comenta",
@@ -766,14 +766,29 @@ final class TranscriptionEngine: ObservableObject {
         lane.score = Double(text.count) * lane.language.probeScoreWeight
             * (0.5 + avgConfidence)
 
-        // 可信说话证据（真实置信度够高、不是一两个字）：
-        // 音乐+说话不屏蔽；屏蔽中主播一开口立刻恢复（<1 秒，
-        // 不等音乐分类窗口）。歌唱置信度还高时不恢复，歌词不翻。
-        if !confidences.isEmpty, avgConfidence >= 0.3, text.count >= 2 {
-            lastConfidentSpeechAt = Date()
-            if isMusicShielded, lastSingingConfidence <= 0.7 {
-                musicCandidateWindows = 0
-                setMusicShielded(false)
+        // 可信说话证据，说话永远优先：
+        // - 真实置信度 ≥0.3 且 ≥2 字；或中间结果无置信度但已
+        //   识别出 ≥8 字的完整短语（中间结果置信度常为 0，
+        //   只认真实置信度会攒不出证据、把说话误杀在屏蔽里）。
+        // 命中即刷新说话时间并无条件立刻解除屏蔽，这句直接
+        // 接着往下翻译，不看音乐/歌唱置信度。
+        // 唯一窄例外（防歌词漏翻）：歌唱 >0.9 且真实置信度
+        // <0.4 的低置信词不解除——纯歌唱歌词通常如此；说话
+        // 置信度正常或歌唱没到 0.9 时一律解除，宁可漏一句
+        // 歌词，不可挡住说话。
+        let hasRealConfidence = !confidences.isEmpty
+        let credibleSpeech = text.count >= 2
+            && ((hasRealConfidence && avgConfidence >= 0.3)
+                || (!hasRealConfidence && text.count >= 8))
+        if credibleSpeech {
+            let likelyLyricsOnly = lastSingingConfidence > 0.9
+                && hasRealConfidence && avgConfidence < 0.4
+            if !likelyLyricsOnly {
+                lastConfidentSpeechAt = Date()
+                if isMusicShielded {
+                    musicCandidateWindows = 0
+                    setMusicShielded(false)
+                }
             }
         }
 
