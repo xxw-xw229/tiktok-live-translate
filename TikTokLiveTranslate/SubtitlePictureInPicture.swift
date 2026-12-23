@@ -339,8 +339,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     /// 新字幕到了就立刻刷一帧（限频合并，尾帧不丢）。
     func update(original: String, translated: String) {
+        let next = translated.isEmpty ? "正在听…" : translated
+        // 文字没变就不渲染新帧（原文/译文两个 onChange 会重复触发）。
+        guard original != currentOriginal || next != currentTranslated else { return }
         currentOriginal = original
-        currentTranslated = translated.isEmpty ? "正在听…" : translated
+        currentTranslated = next
         enqueueFrame()
     }
 
@@ -393,10 +396,10 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     }
 
     /// 喂一帧字幕画面。force=true 时无视限频（心跳、启动、设置变更）；
-    /// 普通文字更新限频约 10 帧/秒，太密的合并成尾帧补喂，不丢最新字。
+    /// 普通文字更新限频约 20 帧/秒，太密的合并成尾帧补喂，不丢最新字。
     private func enqueueFrame(force: Bool = false) {
         let now = Date()
-        if !force, now.timeIntervalSince(lastEnqueueDate) < 0.1 {
+        if !force, now.timeIntervalSince(lastEnqueueDate) < 0.05 {
             scheduleTrailingEnqueue()
             return
         }
@@ -415,7 +418,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         }
 
         // 层没准备好时硬喂会把层打进 failed（黑窗帮凶）。
-        // 没准备好就合并待喂，0.1 秒后补喂最新画面。
+        // 没准备好就合并待喂，0.05 秒后补喂最新画面。
         guard displayLayer.isReadyForMoreMediaData else {
             droppedFrameCount += 1
             scheduleTrailingEnqueue()
@@ -487,11 +490,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         lastFrameDate = Date()
     }
 
-    /// 合并待喂：0.1 秒后喂最新画面（限频尾帧 / 层未就绪补喂共用）。
+    /// 合并待喂：0.05 秒后喂最新画面（限频尾帧 / 层未就绪补喂共用）。
     private func scheduleTrailingEnqueue() {
         guard trailingEnqueueTask == nil else { return }
         trailingEnqueueTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
             guard let self, !Task.isCancelled else { return }
             self.trailingEnqueueTask = nil
             self.enqueueFrame(force: true)

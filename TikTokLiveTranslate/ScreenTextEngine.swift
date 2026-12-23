@@ -64,7 +64,7 @@ final class ScreenTextEngine: ObservableObject {
         // 启动时把开关同步给扩展（默认开，扩展没收到过也按开处理）。
         setEnabled(isEnabled)
         pollTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.pollOnce() }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -86,7 +86,7 @@ final class ScreenTextEngine: ObservableObject {
         let minGap: TimeInterval
         switch thermal {
         case .nominal, .fair:
-            minGap = 0.8
+            minGap = 0.45
         case .serious:
             minGap = 3
             statusText = "屏幕文字：手机发热，已降帧（声音字幕不受影响）"
@@ -94,7 +94,7 @@ final class ScreenTextEngine: ObservableObject {
             statusText = "屏幕文字：手机过热，暂停读屏（声音字幕不受影响）"
             return
         @unknown default:
-            minGap = 0.8
+            minGap = 0.45
         }
         guard Date().timeIntervalSince(lastProcessedAt) >= minGap else { return }
 
@@ -115,7 +115,7 @@ final class ScreenTextEngine: ObservableObject {
         lastFrameAt = frameAt
         lastProcessedAt = Date()
         isProcessing = true
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .userInitiated) { [weak self] in
             let recognized = Self.recognizeText(in: data)
             await MainActor.run {
                 guard let self else { return }
@@ -278,7 +278,7 @@ final class ScreenTextEngine: ObservableObject {
         }.map(Character.init))
     }
 
-    // MARK: - 去重 + 翻译（串行，不和声音翻译抢）
+    // MARK: - 去重 + 翻译（批内并行，声音字幕仍是主线）
 
     private func handleRecognizedLines(_ recognized: [String]) {
         lastLineCount = recognized.count
@@ -309,17 +309,24 @@ final class ScreenTextEngine: ObservableObject {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var translatedBatch: [String] = []
-            for line in fresh {
-                let key = Self.fingerprint(of: line)
-                if let cached = self.translationCache[key] {
-                    translatedBatch.append(cached)
-                    continue
-                }
-                let translated = await self.translateLine(line)
-                self.translationCache[key] = translated
-                translatedBatch.append(translated)
+            // 一批最多 4 条并行翻（旧版串行逐条等），顺序保持不变；
+            // 缓存命中的直接用，不进翻译通道。
+            var slots: [String?] = fresh.map {
+                self.translationCache[Self.fingerprint(of: $0)]
             }
+            await withTaskGroup(of: (Int, String).self) { group in
+                for (index, line) in fresh.enumerated() where slots[index] == nil {
+                    group.addTask { @MainActor [weak self] in
+                        guard let self else { return (index, line) }
+                        return (index, await self.translateLine(line))
+                    }
+                }
+                for await (index, translated) in group {
+                    slots[index] = translated
+                    self.translationCache[Self.fingerprint(of: fresh[index])] = translated
+                }
+            }
+            let translatedBatch = slots.map { $0 ?? "" }
             guard self.isEnabled else { return }
             // 译文阶段再拦一道：与主播说话重合的、礼物计数的不要
             // （原文是英文时回声要翻完才看得出来，如 Come on→快点儿）。

@@ -100,6 +100,18 @@ final class TranscriptionEngine: ObservableObject {
     private var lastTranslatedSource = ""
     private var lastTranslateAt = Date.distantPast
     private var translateTask: Task<Void, Never>?
+    /// 被节流挡下的最新一句 + 补翻任务：主播停顿后没有新 partial
+    /// 来触发时，靠它把最后一句翻出来，不等定稿。
+    private var pendingTranslate: (text: String, language: SourceLanguage)?
+    private var pendingTranslateTask: Task<Void, Never>?
+    /// 翻译会话缓存：同一语种复用一个 session，不每次新建。
+    private var cachedSession: TranslationSession?
+    private var cachedSessionCode = ""
+    /// 译文缓存：同一句再出现（重启重放等）直接上屏，不重翻。
+    private var translationCache: [String: String] = [:]
+    /// 电平/心跳文案发布限频：音频泵 20ms 一泵，但界面重绘不用这么密。
+    private var lastLevelPublishAt = Date.distantPast
+    private var lastHeartbeatPublishAt = Date.distantPast
     /// 翻译序号：旧翻译晚回来不能覆盖新字幕。
     private var translateSequence = 0
     /// 1.2 起默认不强制本机识别：模型没下好时强制本机直接报错、
@@ -127,9 +139,10 @@ final class TranscriptionEngine: ObservableObject {
     private let probeSeconds: TimeInterval = 7
     /// 锁定后这么久没出字（但有声音）就自动重探。
     private let relockSilenceSeconds: TimeInterval = 15
-    /// 中间结果翻译节流：半句就翻，目标说完 1~2 秒出中文。
+    /// 中间结果翻译节流 0.12 秒：半句就翻，被节流挡下的最后一句
+    /// 由尾随任务补翻（见 handleRecognized），停顿也不会漏字。
     /// 零延迟不可能（要先听到词才能识别），界面不承诺零延迟。
-    private let translateThrottleSeconds: TimeInterval = 0.3
+    private let translateThrottleSeconds: TimeInterval = 0.12
 
     // MARK: - 模式切换
 
@@ -195,6 +208,9 @@ final class TranscriptionEngine: ObservableObject {
         recognitionGeneration += 1
         pendingSamples = []
         translateTask?.cancel()
+        pendingTranslateTask?.cancel()
+        pendingTranslateTask = nil
+        pendingTranslate = nil
         audioLevel = 0
         recognitionStateText = "识别已停止"
         statusText = "已停止"
@@ -218,11 +234,11 @@ final class TranscriptionEngine: ObservableObject {
         try? session.setActive(true)
     }
 
-    // MARK: - 音频泵：环形缓冲 -> 识别通道（50ms 一泵，压延迟）
+    // MARK: - 音频泵：环形缓冲 -> 识别通道（20ms 一泵，压延迟）
 
     private func startPump() {
         pumpTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.pumpOnce() }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -242,7 +258,11 @@ final class TranscriptionEngine: ObservableObject {
         }
 
         let level = Self.level(of: samples)
-        audioLevel = max(level, audioLevel * 0.7)
+        // 电平只喂诊断条，0.1 秒发布一次够了，别让界面 50 次/秒重绘抢主线程。
+        if Date().timeIntervalSince(lastLevelPublishAt) >= 0.1 {
+            lastLevelPublishAt = Date()
+            audioLevel = max(level, audioLevel * 0.7)
+        }
         if level > 0.01 {
             lastAudibleAt = Date()
             if warnedNoAudio {
@@ -333,12 +353,16 @@ final class TranscriptionEngine: ObservableObject {
         let heartbeatAge = heartbeat > 0 ? now.timeIntervalSince1970 - heartbeat : -1
         let alive = running && heartbeatAge >= 0 && heartbeatAge < 6
 
-        if alive {
-            heartbeatText = "共享已连接（心跳 \(Int(heartbeatAge)) 秒前）"
-        } else if running {
-            heartbeatText = "共享标记开着但心跳断了（\(heartbeatAge < 0 ? "无心跳" : "\(Int(heartbeatAge)) 秒前")）"
-        } else {
-            heartbeatText = "共享未连接"
+        // 心跳文案 0.5 秒发布一次即可（状态判定本身每泵都做，不受影响）。
+        if now.timeIntervalSince(lastHeartbeatPublishAt) >= 0.5 {
+            lastHeartbeatPublishAt = now
+            if alive {
+                heartbeatText = "共享已连接（心跳 \(Int(heartbeatAge)) 秒前）"
+            } else if running {
+                heartbeatText = "共享标记开着但心跳断了（\(heartbeatAge < 0 ? "无心跳" : "\(Int(heartbeatAge)) 秒前")）"
+            } else {
+                heartbeatText = "共享未连接"
+            }
         }
 
         if alive != isBroadcastRunning {
@@ -583,18 +607,18 @@ final class TranscriptionEngine: ObservableObject {
                 recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
             }
             if lanes.allSatisfy({ $0.dead }) {
-                restartRecognitionThrottled(delay: error.code == 201 ? 5 : 1)
+                restartRecognitionThrottled(delay: error.code == 201 ? 5 : 0.5)
             }
             return
         }
         switch error.code {
         case 1110:
             recognitionStateText = "正在听（暂时没识别到说话，\(tag)）"
-            restartRecognitionThrottled(delay: 0.3)
+            restartRecognitionThrottled(delay: 0.1)
         case 102, 300:
             useOnDeviceRecognition = false
             recognitionStateText = "本机识别资源没就绪，改系统自动选（\(tag)）"
-            restartRecognitionThrottled(delay: 0.5)
+            restartRecognitionThrottled(delay: 0.25)
         case 201:
             recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
             restartRecognitionThrottled(delay: 5)
@@ -603,7 +627,7 @@ final class TranscriptionEngine: ObservableObject {
             restartRecognitionThrottled(delay: 1.5)
         default:
             recognitionStateText = "识别出错，重启中（\(tag)）"
-            restartRecognitionThrottled(delay: 1)
+            restartRecognitionThrottled(delay: 0.5)
         }
     }
 
@@ -613,8 +637,8 @@ final class TranscriptionEngine: ObservableObject {
         startRecognition()
     }
 
-    /// 出错重启退避：距上次重启太近就等够 delay 再重启，
-    /// 避免错误连环触发时疯狂重启（还会撞 1100 上一个还没结束）。
+    /// 出错重启退避：距上次重启太近就等够 delay 再重启（下限 0.25 秒，
+    /// 旧版下限 1 秒，出错后字幕至少断 1 秒），避免连环重启撞 1100。
     /// 等待期间音频由 pump 攒进 pendingSamples，不丢。
     private func restartRecognitionThrottled(delay: TimeInterval) {
         guard isRunning else { return }
@@ -622,7 +646,7 @@ final class TranscriptionEngine: ObservableObject {
         stopRecognition()
         recognitionGeneration += 1
         let elapsed = Date().timeIntervalSince(lastRecognitionRestartAt)
-        let wait = max(delay, 1 - elapsed)
+        let wait = max(delay, 0.25 - elapsed)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             guard let self, self.isRunning, self.lanes.isEmpty else { return }
@@ -650,12 +674,35 @@ final class TranscriptionEngine: ObservableObject {
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
             : "识别中（已出字）"
-        // 中间结果立刻翻，节流 300ms；定稿立刻翻不节流。
+        // 中间结果立刻翻，节流 120ms；定稿立刻翻不节流。
         // 识别和翻译并行：翻译慢不挡下一句识别。
+        // 被节流挡下的最新一句排尾随补翻：主播停顿、没有新 partial
+        // 来触发时，节流窗口一过就把最后一句翻出来，不等定稿。
         let now = Date()
-        guard text != lastTranslatedSource,
-              isFinal || now.timeIntervalSince(lastTranslateAt) >= translateThrottleSeconds
-        else { return }
+        guard text != lastTranslatedSource else { return }
+        let sinceLast = now.timeIntervalSince(lastTranslateAt)
+        guard isFinal || sinceLast >= translateThrottleSeconds else {
+            pendingTranslate = (text, language)
+            if pendingTranslateTask == nil {
+                let wait = translateThrottleSeconds - sinceLast
+                pendingTranslateTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingTranslateTask = nil
+                    guard self.isRunning,
+                          let pending = self.pendingTranslate,
+                          pending.text != self.lastTranslatedSource else { return }
+                    self.pendingTranslate = nil
+                    self.lastTranslatedSource = pending.text
+                    self.lastTranslateAt = Date()
+                    self.translate(pending.text, isFinal: false,
+                                   language: pending.language,
+                                   recordHistory: false)
+                }
+            }
+            return
+        }
+        pendingTranslate = nil
         lastTranslatedSource = text
         lastTranslateAt = now
         translate(text, isFinal: isFinal, language: language,
@@ -673,16 +720,41 @@ final class TranscriptionEngine: ObservableObject {
         translateSequence += 1
         let sequence = translateSequence
         let sourceCode = language.translationCode
+        let cacheKey = "\(sourceCode)|\(text)"
+        // 译文缓存命中直接上屏，零等待。
+        if let cached = translationCache[cacheKey] {
+            translatedText = cached
+            if isFinal, recordHistory {
+                appendHistory(original: text, translated: cached)
+            }
+            publishSubtitle()
+            return
+        }
+        // 旧翻译还没回来就取消，不让它占着翻译通道拖新句。
+        translateTask?.cancel()
         translateTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 // iOS 26 起可以无界面直接建会话，前提是语言包已下载。
                 // 首次下载语言包在主界面用 translationTask 触发（见 ContentView）。
-                let session = TranslationSession(
-                    installedSource: Locale.Language(identifier: sourceCode),
-                    target: Locale.Language(identifier: "zh-Hans")
-                )
+                // 同一语种复用一个 session，不每句新建。
+                let session: TranslationSession
+                if let cached = self.cachedSession,
+                   self.cachedSessionCode == sourceCode {
+                    session = cached
+                } else {
+                    session = TranslationSession(
+                        installedSource: Locale.Language(identifier: sourceCode),
+                        target: Locale.Language(identifier: "zh-Hans")
+                    )
+                    self.cachedSession = session
+                    self.cachedSessionCode = sourceCode
+                }
                 let response = try await session.translate(text)
+                if self.translationCache.count > 200 {
+                    self.translationCache.removeAll()
+                }
+                self.translationCache[cacheKey] = response.targetText
                 // 只认最新一次翻译，旧的晚回来不覆盖新字幕。
                 guard sequence == self.translateSequence else { return }
                 self.translatedText = response.targetText
@@ -691,6 +763,8 @@ final class TranscriptionEngine: ObservableObject {
                 }
                 self.publishSubtitle()
             } catch {
+                // 被新句取消的旧翻译直接丢，不把原文顶上盖新字幕。
+                if Task.isCancelled { return }
                 // 语言包没下好或翻译失败：先把原文顶上，不让字幕窗空白。
                 guard sequence == self.translateSequence else { return }
                 self.translatedText = text
