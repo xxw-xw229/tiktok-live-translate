@@ -1,57 +1,137 @@
 import Foundation
-import Security
 
 /// 主 App 与 Broadcast Upload Extension 共用的配置。
 ///
 /// 2026-12-24 真机教训：免费签名（siboot/SideStore 这类侧载工具）会
 /// 重映射 bundle id 和 App Group，写死的组名和签名后实际开通的组名
 /// 对不上，扩展写、主 App 读就断了（共享红点亮、就是没字幕）。
-/// 所以组名必须运行时从自己的 entitlements 里读实际值，
-/// 主 App 和扩展都走这里，读不到才回退到写死值。
+/// iOS 上没有读取自己 entitlements 的公开接口（那是 macOS 才有的），
+/// 所以改成运行时探测：按候选顺序逐个问系统要共享容器，
+/// 还要在容器里真写一个小测试文件验证可写，第一个能用的就是实际组名。
+/// 主 App 和扩展都走这里同一套逻辑。
 enum SharedConfig {
-    /// 工程里写死的组名，只作回退。改这里时两个 .entitlements 也要一起改。
+    /// 工程里写死的组名，只作候选之一和最后回退。
+    /// 改这里时两个 .entitlements 也要一起改。
     static let fallbackAppGroupID = "group.com.xiaoxie.tiktoklivetranslate"
 
-    /// 实际生效的 App Group：优先读 entitlements 里签名后真实开通的组名。
-    static let appGroupID: String = resolveAppGroupID()
+    /// 工程里写死的主 App bundle id，推导候选组名用。
+    private static let originalMainBundleID = "com.xiaoxie.TikTokLiveTranslate"
 
-    /// 组名来源，诊断行显示用：一眼看出是读到的还是回退的。
-    static let appGroupSource: String = {
-        entitlementAppGroups().isEmpty ? "写死回退" : "签名实际值"
-    }()
+    /// 探测结果只算一次：组名 + 来源说明（诊断行显示）。
+    private static let resolution: (id: String, source: String) = resolveAppGroupID()
 
-    private static func resolveAppGroupID() -> String {
-        let groups = entitlementAppGroups()
-        if let first = groups.first, !first.isEmpty {
-            return first
+    /// 实际生效的 App Group：探测命中的第一个可用组名。
+    static let appGroupID: String = resolution.id
+
+    /// 组名来源，诊断行显示用：一眼看出命中第几个候选还是回退写死。
+    static let appGroupSource: String = resolution.source
+
+    /// 从当前进程的 bundle id 推导主 App 的 bundle id。
+    /// 主 App 里就是它自己；扩展里去掉中间的 BroadcastExtension 一段。
+    /// 这样两边推导出的主 id 相同，后面的共同候选顺序也完全一致，
+    /// 不会主 App 选一个组、扩展选另一个组。
+    private static func derivedMainBundleID() -> String {
+        guard let current = Bundle.main.bundleIdentifier, !current.isEmpty else {
+            return originalMainBundleID
         }
-        // 读不到 entitlements 时，再试几个常见重映射形态，
-        // 哪个能拿到共享容器就用哪个，最后才回退写死值。
-        var candidates = [fallbackAppGroupID]
-        if let bundleID = Bundle.main.bundleIdentifier {
-            candidates.append("group.\(bundleID)")
-            candidates.append("group.\(bundleID.lowercased())")
+        var parts = current.split(separator: ".").map(String.init)
+        if let index = parts.firstIndex(of: "BroadcastExtension") {
+            parts.remove(at: index)
         }
-        for candidate in candidates {
-            if FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: candidate
-            ) != nil {
-                return candidate
-            }
-        }
-        return fallbackAppGroupID
+        let main = parts.joined(separator: ".")
+        return main.isEmpty ? originalMainBundleID : main
     }
 
-    /// 读自己签名里 com.apple.security.application-groups 的实际值。
-    private static func entitlementAppGroups() -> [String] {
-        guard let task = SecTaskCreateFromSelf(nil) else { return [] }
-        var error: Unmanaged<CFError>?
-        guard let value = SecTaskCopyValueForEntitlement(
-            task,
-            "com.apple.security.application-groups" as CFString,
-            &error
-        ) else { return [] }
-        return value as? [String] ?? []
+    /// 候选组名清单（去重、保序）。除最后一条外全部只用两边都能
+    /// 推导出的共同值（写死组名、主 App id、扩展 id、可能的团队编号），
+    /// 保证两边按同一顺序探测、选到同一个组。
+    private static func candidateAppGroupIDs() -> [String] {
+        let mainID = derivedMainBundleID()
+        let extensionID = mainID + ".BroadcastExtension"
+        var candidates: [String] = []
+
+        // 侧载工具若在 Info.plist 里注入了实际组名清单（ALTAppGroups），
+        // 那是最权威的，放最前面。没注入则跳过。
+        if let injected = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            candidates.append(contentsOf: injected)
+        }
+
+        // 1. 工程写死的原组名（没被重映射时就是它）。
+        candidates.append(fallbackAppGroupID)
+        // 2. group.<主 App bundle id>：AltStore/SideStore 类工具
+        //    常见的重映射形态。
+        candidates.append("group.\(mainID)")
+        candidates.append("group.\(mainID.lowercased())")
+        // 3. group.<扩展 bundle id>。
+        candidates.append("group.\(extensionID)")
+        candidates.append("group.\(extensionID.lowercased())")
+        // 4. group.<原主 App bundle id>（大小写形态）。
+        candidates.append("group.\(originalMainBundleID)")
+
+        // 5. 主 id 末段若是侧载工具追加的团队编号（10 位字母数字），
+        //    再试带团队编号的几种拼法，以及去掉团队编号的形态。
+        let parts = mainID.split(separator: ".").map(String.init)
+        if let last = parts.last, parts.count > 1,
+           last.count == 10, last.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            let team = last
+            let baseMainID = parts.dropLast().joined(separator: ".")
+            candidates.append("\(fallbackAppGroupID).\(team)")
+            candidates.append("group.\(team).com.xiaoxie.tiktoklivetranslate")
+            candidates.append("group.\(baseMainID)")
+            candidates.append("group.\(baseMainID.lowercased())")
+            candidates.append("group.\(baseMainID).\(team)")
+        }
+
+        // 6. 最后兜底：group.<当前进程 bundle id>。两边这一条不同，
+        //    但若实际组名真是这个形态，另一边在上面的共同候选里
+        //    （group.<主 id> 或 group.<扩展 id>）会先命中同一个组名。
+        if let current = Bundle.main.bundleIdentifier, !current.isEmpty {
+            candidates.append("group.\(current)")
+            candidates.append("group.\(current.lowercased())")
+        }
+
+        var seen = Set<String>()
+        return candidates.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// 验证某个组名真的可用：系统能给出共享容器，且容器里能真写文件。
+    /// 只问容器不够——没开通的组也可能返回路径但写不进去。
+    /// 测试文件用进程号加随机串命名，写完即删，不碰音频环文件。
+    private static func isUsableAppGroup(_ groupID: String) -> Bool {
+        let fileManager = FileManager.default
+        guard let container = fileManager.containerURL(
+            forSecurityApplicationGroupIdentifier: groupID
+        ) else {
+            return false
+        }
+        do {
+            try fileManager.createDirectory(
+                at: container,
+                withIntermediateDirectories: true,
+                attributes: nil
+            )
+        } catch {
+            return false
+        }
+        let probeName = ".appgroup-probe-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+        let probeURL = container.appendingPathComponent(probeName)
+        let payload = Data("ok".utf8)
+        guard fileManager.createFile(atPath: probeURL.path, contents: payload, attributes: nil) else {
+            return false
+        }
+        let readBack = try? Data(contentsOf: probeURL)
+        try? fileManager.removeItem(at: probeURL)
+        return readBack == payload
+    }
+
+    private static func resolveAppGroupID() -> (id: String, source: String) {
+        let candidates = candidateAppGroupIDs()
+        for (index, candidate) in candidates.enumerated() {
+            if isUsableAppGroup(candidate) {
+                return (candidate, "探测命中候选\(index + 1)/\(candidates.count)")
+            }
+        }
+        return (fallbackAppGroupID, "回退写死，候选\(candidates.count)个全未命中")
     }
 
     /// Broadcast 扩展的 bundle id：运行时从主 App 自己的 id 推导。
