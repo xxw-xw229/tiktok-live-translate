@@ -25,6 +25,10 @@ struct ContentView: View {
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var broadcastWasRunning = false
     @State private var autoOpenedThisBroadcast = false
+    /// 冷启动只认第一次 onAppear：共享+翻译都在跑就自动飘窗，
+    /// 不被上次手动关闭挡住（手动关闭标记本来就不持久化，
+    /// 这里再清一次双保险）。之后 onAppear 重入走门控。
+    @State private var didColdStartPipCheck = false
     /// 设置第二层（sheet）：所有开关/手动语言/检查/诊断都在里面。
     @State private var showSettings = false
     @State private var copiedHint = ""
@@ -112,14 +116,18 @@ struct ContentView: View {
             engine.setMusicShieldEnabled(blockMusicEnabled)
             screenEngine.setEnabled(screenTextEnabled)
             screenEngine.start()
-            pip.update(original: "", translated: "正在听…")
+            pip.update(original: "", translated: "")
             // 冷启动/闪退重启后扩展可能还在跑：立刻查一次并同步界面，
             // 不要显示「还没开始」让用户重复点。共享在跑就飘窗。
             engine.refreshBroadcastStateNow()
             if engine.isBroadcastRunning {
                 broadcastWasRunning = true
-                pip.start()
+                // 冷启动（第一次出现）共享+翻译都在跑：自动飘窗，
+                // 清手动关闭，不让上次的手动关闭跨启动挡住。
+                // 之后重入 onAppear 走门控，手动关过保持关。
+                pip.start(clearManualClose: !didColdStartPipCheck)
             }
+            didColdStartPipCheck = true
         }
         .onChange(of: scenePhase) { _, phase in
             // 回前台立刻查共享状态，不等下一轮轮询。
@@ -263,7 +271,7 @@ struct ContentView: View {
                 return "共享已开始，点「重新开始」听声音"
             }
             if pip.userClosedWindow, !pip.isActive {
-                return "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+                return "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
             }
             if engine.isMusicShielded {
                 return "♪ 背景音乐，已屏蔽"
@@ -478,7 +486,7 @@ struct ContentView: View {
                 Text(engine.isBroadcastRunning
                      ? (engine.isRunning
                         ? (pip.userClosedWindow && !pip.isActive
-                           ? "字幕窗已手动关闭，点下面「飘出字幕窗」再打开"
+                           ? "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
                            : "字幕窗飘在 TikTok 上，评论在下区")
                         : "共享已开始，点下面「重新开始」听声音")
                      : "弹窗选「小蟹专属」，再点「开始录制」")
@@ -498,12 +506,12 @@ struct ContentView: View {
 
     // MARK: - 打开 TikTok
 
-    private func openTikTokAfterDelay() {
+    private func openTikTokAfterDelay(maxWaitAttempts: Int = 16) {
         // 必须在前台先把字幕窗启动占位再跳 TikTok：切后台后手动
-        // 启动会被系统拒。等窗飘出再跳，最多等 4 秒（等不到也跳，
+        // 启动会被系统拒。等窗飘出再跳，最多等约 4 秒（等不到也跳，
         // 回来点「飘出字幕窗」可恢复，诊断行会写失败原因）。
         Task { @MainActor in
-            for _ in 0..<16 {
+            for _ in 0..<maxWaitAttempts {
                 if pip.isActive { break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
@@ -551,10 +559,8 @@ struct ContentView: View {
             }
             // 中文多行完整显示（不设行数上限），长句按长度自动缩小
             // 字号（27→23→20），绝不省略号截断、后面出不来。
-            // 原文在、中文没到显示「翻译中…」，不许显示「正在听…」。
-            Text(engine.translatedText.isEmpty
-                ? (engine.originalText.isEmpty ? "正在听…" : "翻译中…")
-                : engine.translatedText)
+            // 不显示占位字：没译文留空，译文到了直接显示。
+            Text(engine.translatedText.isEmpty ? " " : engine.translatedText)
                 .font(.system(
                     size: engine.translatedText.count > 60 ? 20
                         : engine.translatedText.count > 36 ? 23 : 27,
@@ -629,10 +635,16 @@ struct ContentView: View {
     private var actionRow: some View {
         HStack(spacing: 10) {
             Button {
-                // 打开 TikTok 不算明确要窗：手动关过就保持关，
-                // 只切过去，不把窗又飘出来。
-                pip.start()
-                openTikTok()
+                // 点「打开 TikTok」= 明确要去看直播带字幕（2.6 真机：
+                // 手动关过后开着翻译去 TikTok 没窗，用户不满意）：
+                // 清手动关闭，先飘出小窗再打开 TikTok。
+                // 只是切桌面/其他软件没点这个按键，仍保持关不跳。
+                pip.start(clearManualClose: true)
+                if engine.isBroadcastRunning {
+                    openTikTokAfterDelay(maxWaitAttempts: 12)
+                } else {
+                    openTikTok()
+                }
             } label: {
                 smallButtonLabel("打开 TikTok")
             }
@@ -657,7 +669,7 @@ struct ContentView: View {
                 Button {
                     engine.start()
                     screenEngine.start()
-                    pip.update(original: "", translated: "正在听…")
+                    pip.update(original: "", translated: "")
                     // 重新开翻译小窗自动打开（停过再开也要飘，
                     // 不只第一次共享时飘）。明确操作，清手动关闭。
                     pip.start(clearManualClose: true)
@@ -1038,7 +1050,7 @@ struct ContentView: View {
             diagnosticLine("\(engine.heartbeatText) · \(engine.recognitionStateText) · \(pip.stateText)")
             diagnosticLine("\(pip.possibleText) · \(pip.audioSessionText)")
             diagnosticLine(pip.frameDiagnosticText)
-            diagnosticLine("\(engine.languagePackText) · \(SharedConfig.diagnosticText)")
+            diagnosticLine("\(engine.languagePackText)\(engine.lastTranslationError.isEmpty ? "" : " · \(engine.lastTranslationError)") · \(SharedConfig.diagnosticText)")
             diagnosticLine("\(engine.detectedLanguageText) · \(screenEngine.statusText)（最近识别 \(screenEngine.lastLineCount) 行）")
             Text("戴耳机也能用，不用开外放。只听直播/视频声音，不录你说话；屏幕画面只在本机识别，不存不上传。字幕目标说完约1~2秒出中文，要先听到词才能识别，不是零延迟。")
                 .font(.system(size: 12))

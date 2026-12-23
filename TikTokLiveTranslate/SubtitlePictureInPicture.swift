@@ -104,7 +104,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 点「重新开始」小窗自动打开，手动关掉后切桌面/其他软件
     /// 又自己跳出来）。手动关了就保持关：切桌面、切其他 App、
     /// 回前台、共享心跳恢复都不许自动再飘；只有用户点
-    /// 「飘出字幕窗」/「重新开始」或重新开始共享才清掉。
+    /// 「飘出字幕窗」/「打开 TikTok」/「重新开始」、重新开始
+    /// 共享或冷启动（共享+翻译都在跑）才清掉。不持久化，
+    /// App 重启后不挡窗。
     /// 程序自己关的（停止翻译/共享断开/改尺寸重启）不设它。
     @Published private(set) var userClosedWindow = false
     /// 字幕窗状态一句话：未启动/启动中/已飘出/启动失败+原因。
@@ -242,7 +244,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var pipController: AVPictureInPictureController?
     private var heartbeatTimer: Timer?
     private var currentOriginal = ""
-    private var currentTranslated = "正在听…"
+    private var currentTranslated = ""
     /// 屏幕评论翻译，最新在前最多 2 条，只显示在下区「屏幕评论」小字区。
     private var currentScreenLines: [String] = []
     private var startRetryCount = 0
@@ -440,9 +442,10 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// TikTok 自己的小窗飘着时系统只有一个画中画位，我们启动必失败，
     /// 所以失败要隔 1 秒重试并明示关掉 TikTok 小窗。
     /// clearManualClose=true 只给明确操作用：用户点「飘出字幕窗」/
-    /// 「重新开始」、重新开始共享（停→开边沿）、改尺寸程序重启。
-    /// 其余自动调用（冷启动、回前台、心跳恢复、打开 TikTok）
-    /// 一律默认 false，手动关过就直接返回，绝不自己再飘。
+    /// 「打开 TikTok」/「重新开始」、重新开始共享（停→开边沿）、
+    /// 冷启动第一次检查、改尺寸程序重启。其余自动调用（回前台、
+    /// 心跳恢复、切桌面/其他软件）一律默认 false，手动关过就
+    /// 直接返回，绝不自己再飘。
     func start(clearManualClose: Bool = false) {
         guard isSupported else {
             stateText = "这台手机不支持画中画字幕窗"
@@ -454,7 +457,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             retryTask?.cancel()
             retryTask = nil
             pipController?.canStartPictureInPictureAutomaticallyFromInline = false
-            stateText = "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+            stateText = "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
             return
         }
         // 明确要飘了，把切后台自动进画中画打开（手动关时关掉过）。
@@ -568,7 +571,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         pipController?.stopPictureInPicture()
         stateText = userClosedWindow
-            ? "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+            ? "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
             : "字幕窗已关闭"
     }
 
@@ -588,11 +591,9 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     /// 新字幕到了就立刻刷一帧（限频合并，尾帧不丢）。
     func update(original: String, translated: String) {
-        // 原文非空时绝不显示「正在听…」：中文没到是「翻译中…」，
-        // 原文中文同生同清，只有都空才算在听（真机截图教训）。
-        let next = translated.isEmpty
-            ? (original.isEmpty ? "正在听…" : "翻译中…")
-            : translated
+        // 不显示任何占位字（用户要求删掉「正在听/翻译中」）：
+        // 没译文中文区留空，译文到了直接显示；失败原因照常显示。
+        let next = translated
         // 文字没变就不渲染新帧（原文/译文两个 onChange 会重复触发）。
         guard original != currentOriginal || next != currentTranslated else { return }
         currentOriginal = original
@@ -800,7 +801,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
                 self.resizeRestartTask = nil
                 self.pipController?
                     .canStartPictureInPictureAutomaticallyFromInline = false
-                self.stateText = "字幕窗已手动关闭，点「飘出字幕窗」再打开"
+                self.stateText = "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
             }
             self.refreshFrameDiagnostic()
         }
