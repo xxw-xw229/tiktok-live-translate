@@ -165,7 +165,7 @@ final class TranscriptionEngine: ObservableObject {
             let authorized = await requestSpeechAuthorization()
             guard authorized else {
                 speechPermissionDenied = true
-                statusText = "没拿到语音识别权限：去「设置 → 隐私与安全性 → 语音识别」打开「小蟹专属」"
+                statusText = "没拿到语音识别权限：去「设置 → 隐私与安全性 → 语音识别」打开「直播翻译」"
                 recognitionStateText = "识别没权限"
                 isRunning = false
                 return

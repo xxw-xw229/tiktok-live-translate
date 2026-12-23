@@ -7,7 +7,7 @@ import UIKit
 /// 单一克制青绿只点状态/勾选。第一屏只有标题、状态一行、一个主按钮、
 /// 两区字幕预览（上「主播说的话」大字、下「屏幕评论」小字，彻底分开）；
 /// 字号/双语/自动打开/屏幕文字/手动语言/检查/诊断全收进「设置」第二层，
-/// 主屏不堆设置行、不放大段说明。点主按钮开始共享（弹窗选「小蟹专属」）
+/// 主屏不堆设置行、不放大段说明。点主按钮开始共享（弹窗选「直播翻译」）
 /// 后自动跳 TikTok，字幕窗飘在画面上，语言自动识别不用选。
 ///
 /// 说明：iOS 不允许把字幕注入 TikTok 内部，能做到最接近自动的是：
@@ -83,7 +83,7 @@ struct ContentView: View {
                     .padding(.trailing, 16)
                     .padding(.bottom, 16)
             }
-            .navigationTitle("小蟹专属")
+            .navigationTitle("直播翻译")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSettings) {
@@ -160,7 +160,7 @@ struct ContentView: View {
     private var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("小蟹专属")
+                Text("直播翻译")
                     .font(.system(size: 34, weight: .semibold))
                     .foregroundStyle(.white)
                 Text("自动识别语言 · 实时中文字幕")
@@ -246,7 +246,7 @@ struct ContentView: View {
             Text("语音识别权限没打开，字幕出不来。")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
-            Text("点下面按钮去设置，在「隐私与安全性 → 语音识别」里打开「小蟹专属」。")
+            Text("点下面按钮去设置，在「隐私与安全性 → 语音识别」里打开「直播翻译」。")
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary)
                 .lineSpacing(3)
@@ -414,7 +414,7 @@ struct ContentView: View {
                     .foregroundStyle(.black)
                 Text(engine.isBroadcastRunning
                      ? "字幕窗飘在 TikTok 上，评论在下区"
-                     : "弹窗选「小蟹专属」，再点「开始录制」")
+                     : "弹窗选「直播翻译」，再点「开始录制」")
                     .font(.system(size: 13))
                     .foregroundStyle(.black.opacity(0.55))
             }
@@ -708,7 +708,7 @@ struct ContentView: View {
                 title: "语音识别权限",
                 ok: !engine.speechPermissionDenied,
                 hint: engine.speechPermissionDenied
-                    ? "去设置 → 隐私与安全性 → 语音识别，打开小蟹专属"
+                    ? "去设置 → 隐私与安全性 → 语音识别，打开直播翻译"
                     : "已允许"
             ),
             CheckItem(
@@ -721,7 +721,7 @@ struct ContentView: View {
                 ok: engine.isBroadcastRunning,
                 hint: engine.isBroadcastRunning
                     ? engine.heartbeatText
-                    : "点大按钮开始共享，弹窗选小蟹专属"
+                    : "点大按钮开始共享，弹窗选直播翻译"
             ),
             CheckItem(
                 title: "听到直播声音",
