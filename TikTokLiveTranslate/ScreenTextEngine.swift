@@ -372,17 +372,25 @@ final class ScreenTextEngine: ObservableObject {
         var hasKana = false
         var hasHangul = false
         var hasThai = false
+        var scriptCode: String?
         for scalar in text.unicodeScalars {
             switch scalar.value {
             case 0x3040...0x30FF: hasKana = true
             case 0xAC00...0xD7AF: hasHangul = true
             case 0x0E00...0x0E7F: hasThai = true
+            case 0x0E80...0x0EFF: scriptCode = scriptCode ?? "lo"
+            case 0x1000...0x109F: scriptCode = scriptCode ?? "my"
+            case 0x1780...0x17FF: scriptCode = scriptCode ?? "km"
+            case 0x0600...0x06FF: scriptCode = scriptCode ?? "ar"
+            case 0x0900...0x097F: scriptCode = scriptCode ?? "hi"
+            case 0x0400...0x04FF: scriptCode = scriptCode ?? "ru"
             default: continue
             }
         }
         if hasKana { return "ja" }
         if hasHangul { return "ko" }
         if hasThai { return "th" }
+        if let scriptCode { return scriptCode }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
         switch recognizer.dominantLanguage {
@@ -394,6 +402,16 @@ final class ScreenTextEngine: ObservableObject {
         case .japanese: return "ja"
         case .korean: return "ko"
         case .thai: return "th"
+        case .indonesian: return "id"
+        case .malay: return "ms"
+        case .tagalog: return "fil"
+        case .portuguese: return "pt"
+        case .russian: return "ru"
+        case .arabic: return "ar"
+        case .hindi: return "hi"
+        case .burmese: return "my"
+        case .khmer: return "km"
+        case .lao: return "lo"
         case .simplifiedChinese, .traditionalChinese: return "zh"
         default: return "en"
         }

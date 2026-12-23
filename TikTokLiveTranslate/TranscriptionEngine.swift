@@ -34,7 +34,7 @@ private final class RecognitionLane {
 /// 用 Speech 识别成原文，用 Translation 框架翻成简体中文。
 ///
 /// 2.0 全自动：默认自动识别主播语言——先英/日/韩/西四路并行探测
-/// 5~8 秒，比出字量和置信度，赢家锁定单路跑；探不出再探泰/越/法/德；
+/// 5~8 秒，比出字量和置信度，赢家锁定单路跑；探不出再探泰/越/印尼/马来，再探菲/法/德/葡/俄/阿/印地/缅/高棉/老挝；
 /// 锁定后 15 秒听不到字（但有声音）自动重探，防主播换语言。
 /// 手动选语言只作兜底。探测期间最领先那路的半句就先上字幕，不等锁定。
 ///
@@ -88,7 +88,7 @@ final class TranscriptionEngine: ObservableObject {
     private var lanes: [RecognitionLane] = []
     /// 自动模式已锁定的语言；nil 表示还在探测。
     private var lockedLanguage: SourceLanguage?
-    /// 探测梯队：0 第一梯队（英日韩西），1 第二梯队（泰越法德）。
+    /// 探测梯队：0 第一（英日韩西），1 第二（泰越印尼马来），2 第三（菲法德葡俄阿印地缅高棉老挝）。
     private var probeTier = 0
     private var probeStartedAt = Date()
     private var lockedAt = Date.distantPast
@@ -401,9 +401,7 @@ final class TranscriptionEngine: ObservableObject {
 
         let languages: [SourceLanguage]
         if isProbing {
-            languages = probeTier == 0
-                ? SourceLanguage.probePrimary
-                : SourceLanguage.probeSecondary
+            languages = SourceLanguage.probeTier(probeTier)
             probeStartedAt = Date()
             detectedLanguageText = "自动识别中…"
             recognitionStateText = "自动探测中（\(languages.map(\.displayName).joined(separator: "/"))）"
@@ -458,8 +456,23 @@ final class TranscriptionEngine: ObservableObject {
         lanes = started
 
         if lanes.isEmpty {
-            recognitionStateText = "识别不可用（\(languages.map(\.id).joined(separator: ","))）"
-            statusText = "识别暂时不可用，等语言包下好或手动换个语言"
+            // 这一梯队语言苹果识别全不支持（recognizer 建不出或不可用）：
+            // 自动模式直接换下一梯队，不卡死、不刷屏报错。
+            if isProbing {
+                if probeTier < 2 {
+                    probeTier += 1
+                    restartRecognition()
+                } else {
+                    // 三梯队全不支持（极少见）：回退英文锁定出字，
+                    // 15 秒无字会自动重探，不会一直错下去。
+                    lockLanguage(.fallback, provisionalText: "")
+                }
+            } else {
+                let language = languages.first ?? sourceLanguage
+                recognitionStateText = "此语言暂不支持识别（\(language.displayName)）"
+                statusText = "「\(language.displayName)」暂不支持，换个语言或打开自动识别"
+                detectedLanguageText = "此语言暂不支持：\(language.displayName)"
+            }
             return
         }
 
@@ -518,6 +531,46 @@ final class TranscriptionEngine: ObservableObject {
                     "willkommen", "Geschenk", "Rose", "kommentiert", "teilt",
                     "gefällt mir", "los geht's", "unglaublich", "guten Abend",
                     "Battle"]
+        case "id-ID":
+            return ["TikTok", "live", "ikuti saya", "terima kasih",
+                    "selamat datang", "hadiah", "mawar", "komentar",
+                    "bagikan", "suka", "ayo", "halo semuanya",
+                    "sayang kalian", "semangat"]
+        case "ms-MY":
+            return ["TikTok", "live", "ikut saya", "terima kasih",
+                    "selamat datang", "hadiah", "bunga ros", "komen",
+                    "kongsi", "suka", "jom", "halo semua",
+                    "sayang korang", "semangat"]
+        case "fil-PH":
+            return ["TikTok", "live", "follow niyo ako", "salamat",
+                    "welcome", "regalo", "rosas", "comment", "share",
+                    "like", "tara na", "kamusta kayo", "mahal ko kayo",
+                    "laban"]
+        case "pt-BR":
+            return ["TikTok", "ao vivo", "me segue", "obrigado gente",
+                    "bem-vindos", "presente", "rosa", "comenta",
+                    "compartilha", "curte", "vamos", "boa noite",
+                    "batalha", "amo vocês"]
+        case "ru-RU":
+            return ["TikTok", "прямой эфир", "подпишись", "спасибо ребята",
+                    "добро пожаловать", "подарок", "роза", "комментируй",
+                    "поделись", "лайк", "давай", "добрый вечер",
+                    "батл", "люблю вас"]
+        case "ar-SA":
+            return ["TikTok", "بث مباشر", "تابعوني", "شكرا لكم",
+                    "أهلا وسهلا", "هدية", "وردة", "علقوا", "شاركوا",
+                    "لايك", "يلا", "مساء الخير", "معركة", "أحبكم"]
+        case "hi-IN":
+            return ["TikTok", "लाइव", "फॉलो करो", "धन्यवाद दोस्तों",
+                    "स्वागत है", "गिफ्ट", "गुलाब", "कमेंट करो",
+                    "शेयर करो", "लाइक करो", "चलो", "नमस्ते",
+                    "बैटल", "आपसे प्यार है"]
+        case "my-MM":
+            return ["TikTok", "မင်္ဂလာပါ", "ကျေးဇူးတင်ပါတယ်"]
+        case "km-KH":
+            return ["TikTok", "សួស្តី", "អរគុណ"]
+        case "lo-LA":
+            return ["TikTok", "ສະບາຍດີ", "ຂອບໃຈ"]
         default:
             return ["TikTok"]
         }
@@ -586,13 +639,15 @@ final class TranscriptionEngine: ObservableObject {
 
         if best.score >= 8 {
             lockLanguage(best.language, provisionalText: best.bestText)
-        } else if probeTier == 0 {
-            probeTier = 1
-            recognitionStateText = "自动探测中（换泰/越/法/德）"
+        } else if probeTier < 2 {
+            probeTier += 1
+            recognitionStateText = probeTier == 1
+                ? "自动探测中（换泰/越/印尼/马来）"
+                : "自动探测中（换菲/法/德/葡/俄/阿/印地/缅/高棉/老挝）"
             restartRecognition()
         } else if lastAudibleAt != nil,
                   Date().timeIntervalSince(lastAudibleAt ?? .distantPast) < probeSeconds {
-            // 两梯队都探不出但确实有声音：先按手动兜底语言锁定出字，
+            // 三梯队都探不出但确实有声音：先按手动兜底语言锁定出字，
             // 15 秒无字会自动重探，不会一直错下去。
             lockLanguage(sourceLanguage, provisionalText: "")
         } else {
@@ -659,7 +714,14 @@ final class TranscriptionEngine: ObservableObject {
                 recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
             }
             if lanes.allSatisfy({ $0.dead }) {
-                restartRecognitionThrottled(delay: error.code == 201 ? 5 : 0.5)
+                if error.code != 201, probeTier < 2 {
+                    // 这一梯队全废（多半语言不支持）：换下一梯队，
+                    // 不在同一梯队连环重启刷屏。
+                    probeTier += 1
+                    restartRecognition()
+                } else {
+                    restartRecognitionThrottled(delay: error.code == 201 ? 5 : 0.5)
+                }
             }
             return
         }
