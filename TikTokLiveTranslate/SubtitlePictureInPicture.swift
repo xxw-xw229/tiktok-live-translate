@@ -11,12 +11,57 @@ enum SubtitleFontSize: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// 画在 720x432 字幕帧上的中文基准字号，长句在此基础上自动缩小。
+    /// 画在字幕帧上的中文基准字号（中档窗 720x432），
+    /// 长句在此基础上自动缩小，窗大小档位再乘缩放系数。
     var translatedPointSize: CGFloat {
         switch self {
         case .small: return 40
         case .medium: return 48
         case .large: return 56
+        }
+    }
+}
+
+/// 字幕窗大小四档（设置里选，记住上次选择）。
+/// 改的是字幕帧宽高比：小档是矮条横窗、更不挡画面，
+/// 特大档接近方形、字最大。飘在 TikTok 上还能双指捏合缩放，
+/// 系统画中画本身支持，没有代码拦它（requiresLinearPlayback
+/// 只隐藏快进快退控件，不影响缩放）。
+enum SubtitleWindowSize: String, CaseIterable, Identifiable {
+    case small = "小"
+    case medium = "中"
+    case large = "大"
+    case extraLarge = "特大"
+
+    var id: String { rawValue }
+
+    /// 字幕帧尺寸：宽固定 720，靠高度改窗的形状和占屏面积。
+    var frameSize: CGSize {
+        switch self {
+        case .small: return CGSize(width: 720, height: 288)       // 2.5:1 矮条
+        case .medium: return CGSize(width: 720, height: 432)      // 5:3 现状
+        case .large: return CGSize(width: 720, height: 540)       // 4:3
+        case .extraLarge: return CGSize(width: 720, height: 720)  // 1:1
+        }
+    }
+
+    /// 主 App 右下角源窗预览尺寸，和帧同比例，避免黑边。
+    var sourceViewSize: CGSize {
+        switch self {
+        case .small: return CGSize(width: 180, height: 72)
+        case .medium: return CGSize(width: 180, height: 108)
+        case .large: return CGSize(width: 180, height: 135)
+        case .extraLarge: return CGSize(width: 160, height: 160)
+        }
+    }
+
+    /// 帧内字号缩放：小档字相应小但仍可读，大档字更大。
+    var fontScale: CGFloat {
+        switch self {
+        case .small: return 0.82
+        case .medium: return 1.0
+        case .large: return 1.12
+        case .extraLarge: return 1.25
         }
     }
 }
@@ -76,6 +121,18 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             enqueueFrame()
         }
     }
+    /// 字幕窗大小四档，记住上次选择。改档立刻生效：
+    /// 重建像素缓冲池、按新尺寸重渲染；小窗正飘着且软件在前台
+    /// （在设置里调档时必然前台）就自动重启一次小窗换新比例，
+    /// 不用用户手动关开。后台不重启，免得启动被系统拒，
+    /// 新尺寸帧照常喂，下次飘出就是新大小。
+    @Published var windowSize: SubtitleWindowSize {
+        didSet {
+            guard windowSize != oldValue else { return }
+            UserDefaults.standard.set(windowSize.rawValue, forKey: "settings.subtitleWindowSize")
+            applyWindowSize()
+        }
+    }
     /// 字幕窗角落显示的语言标签，如「自动→中文」「已锁定英文→中文」。
     var languageLabel: String = "自动→中文" {
         didSet {
@@ -117,14 +174,17 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var lastEnqueueDate = Date.distantPast
     private var trailingEnqueueTask: Task<Void, Never>?
 
-    /// 字幕帧尺寸：720x432（5:3）。2.3 加高，保证原文 2 行 +
-    /// 中文 3 行 + 评论区都放得下，飘在 TikTok 顶部仍是横条。
-    private let frameSize = CGSize(width: 720, height: 432)
+    /// 字幕帧尺寸随大小档位变（中档 720x432）。
+    private var frameSize: CGSize { windowSize.frameSize }
+    /// 改档自动重启小窗的延迟任务；停止翻译时取消，免得关了又飘出来。
+    private var resizeRestartTask: Task<Void, Never>?
 
     override init() {
         let savedSize = UserDefaults.standard.string(forKey: "settings.subtitleFontSize")
         fontSize = SubtitleFontSize(rawValue: savedSize ?? "") ?? .medium
         bilingual = UserDefaults.standard.object(forKey: "settings.bilingual") as? Bool ?? true
+        let savedWindow = UserDefaults.standard.string(forKey: "settings.subtitleWindowSize")
+        windowSize = SubtitleWindowSize(rawValue: savedWindow ?? "") ?? .medium
         super.init()
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1).cgColor
@@ -190,7 +250,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             // makeUIView 时 view 尺寸常为零，零尺寸源层会让
             // isPictureInPicturePossible 一直为 false、启动直接失败。
             displayLayer.frame = view.bounds.isEmpty
-                ? CGRect(x: 0, y: 0, width: 180, height: 108)
+                ? CGRect(origin: .zero, size: windowSize.sourceViewSize)
                 : view.bounds
             view.layer.addSublayer(displayLayer)
         }
@@ -316,7 +376,29 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 关闭字幕窗：停止翻译、共享断开时自动调用，
     /// 小窗立刻消失，不留空窗。启动重试/心跳一并停掉，
     /// 免得关了又被重试链重新飘出来。
+    /// 改档生效：新尺寸帧立刻喂；小窗正飘着且在前台就自动
+    /// 重启一次换新宽高比（系统对已飘出窗口的比例变更不保证
+    /// 立刻跟随，重启最稳）。重启走正常 start 链路，
+    /// 停止翻译会取消这个任务，不会关了又自己飘出来。
+    private func applyWindowSize() {
+        makePixelBufferPool()
+        enqueueFrame(force: true)
+        guard isActive,
+              UIApplication.shared.applicationState == .active else { return }
+        expectedStop = true
+        pipController?.stopPictureInPicture()
+        resizeRestartTask?.cancel()
+        resizeRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.resizeRestartTask = nil
+            self.start()
+        }
+    }
+
     func stop() {
+        resizeRestartTask?.cancel()
+        resizeRestartTask = nil
         pendingStart = false
         expectedStop = true
         retryTask?.cancel()
@@ -437,6 +519,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             screenLines: currentScreenLines,
             languageLabel: languageLabel,
             fontSize: fontSize,
+            windowSize: windowSize,
             size: frameSize,
             pool: pixelBufferPool
         ) else {
@@ -611,7 +694,8 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
 /// 把字幕画成一帧图片：不透明深色底，上区标「主播说的话」大号中文
 /// + 原文小字，细线分隔，下区标「屏幕评论」小字淡字最多 2 条，
 /// 两区彻底分开不混排（没有评论时下区不占地方）。
-/// 帧 720x432，排版按尺寸算。所有文字换行显示完整、长句自动
+/// 帧尺寸随大小档位变（中档 720x432），排版按尺寸缩放。
+/// 所有文字换行显示完整、长句自动
 /// 缩小字号、实在超长显示尾部，绝不省略号截断（2.3 修）。
 enum SubtitleRenderer {
     static func render(
@@ -620,6 +704,7 @@ enum SubtitleRenderer {
         screenLines: [String],
         languageLabel: String,
         fontSize: SubtitleFontSize,
+        windowSize: SubtitleWindowSize,
         size: CGSize,
         pool: CVPixelBufferPool?
     ) -> CVPixelBuffer? {
@@ -676,54 +761,60 @@ enum SubtitleRenderer {
 
         let padding: CGFloat = 28
         let textWidth = size.width - padding * 2
+        // 布局随窗高缩放（中档 432 为基准 1.0），字号随档位缩放。
+        let layoutScale = size.height / 432
+        let fontScale = windowSize.fontScale
 
         // 上区标签「主播说的话」左对齐，语言标签靠右，都是小字灰色。
         // 一眼分清：大字是主播说的话，下区小字才是屏幕评论。
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 19, weight: .semibold),
+            .font: UIFont.systemFont(ofSize: 19 * fontScale, weight: .semibold),
             .foregroundColor: UIColor(white: 0.55, alpha: 1),
         ]
         ("主播说的话" as NSString).draw(
-            at: CGPoint(x: padding, y: 14),
+            at: CGPoint(x: padding, y: 14 * layoutScale),
             withAttributes: labelAttrs
         )
         let langStyle = NSMutableParagraphStyle()
         langStyle.alignment = .right
         let langAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 19, weight: .medium),
+            .font: UIFont.systemFont(ofSize: 19 * fontScale, weight: .medium),
             .foregroundColor: UIColor(white: 0.40, alpha: 1),
             .paragraphStyle: langStyle,
         ]
         (languageLabel as NSString).draw(
-            with: CGRect(x: padding, y: 14, width: textWidth, height: 26),
+            with: CGRect(x: padding, y: 14 * layoutScale, width: textWidth, height: 26 * layoutScale),
             options: [.usesLineFragmentOrigin],
             attributes: langAttrs,
             context: nil
         )
 
         let hasScreen = !screenLines.isEmpty
-        // 布局（帧高 432）：标签 14~40；原文（英文等）在上最多 2 行、
+        // 布局（以中档帧高 432 为基准缩放）：标签在顶；原文在上最多 2 行、
         // 中文大字在下最多 3 行（小谢定版顺序）；有评论时底部留
         // 144 给分隔线+标签+评论（每条最多 2 行、最多 2 条）。
         // 全部换行完整显示：长句先自动缩小字号，实在超长显示尾部，
         // 绝不省略号截断（build7 真机中文一行截断的修法）。
-        let originalHeight: CGFloat = original.isEmpty ? 0 : 56
-        let translatedY: CGFloat = 44 + originalHeight + (original.isEmpty ? 0 : 4)
-        let commentAreaHeight: CGFloat = hasScreen ? 144 : 0
+        let originalHeight: CGFloat = original.isEmpty ? 0 : 56 * layoutScale
+        let translatedY: CGFloat = 44 * layoutScale + originalHeight
+            + (original.isEmpty ? 0 : 4 * layoutScale)
+        // 评论区随窗高缩放但设上下限：小档别挤没、大档别占太满。
+        let commentAreaHeight: CGFloat = hasScreen
+            ? min(max(144 * layoutScale, 110), 210) : 0
         let translatedHeight = size.height - translatedY - commentAreaHeight
-            - (hasScreen ? 12 : 16)
+            - (hasScreen ? 12 : 16) * layoutScale
 
         // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空），
         // 最多 2 行，长了缩字号/显示尾部，不截断。
         if !original.isEmpty {
             let fitted = fitText(
-                original, baseSize: 21, minSize: 17, weight: .regular,
-                width: textWidth, maxLines: 2, maxHeight: originalHeight,
-                lineSpacing: 3
+                original, baseSize: 21 * fontScale, minSize: 17 * fontScale,
+                weight: .regular, width: textWidth, maxLines: 2,
+                maxHeight: originalHeight, lineSpacing: 3 * fontScale
             )
             let originalStyle = NSMutableParagraphStyle()
             originalStyle.alignment = .center
-            originalStyle.lineSpacing = 3
+            originalStyle.lineSpacing = 3 * fontScale
             originalStyle.lineBreakMode = .byWordWrapping
             let originalAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: fitted.size),
@@ -733,7 +824,7 @@ enum SubtitleRenderer {
             (fitted.text as NSString).draw(
                 with: CGRect(
                     x: padding,
-                    y: 44 + max(0, (originalHeight - fitted.height) / 2),
+                    y: 44 * layoutScale + max(0, (originalHeight - fitted.height) / 2),
                     width: textWidth,
                     height: originalHeight
                 ),
@@ -747,13 +838,15 @@ enum SubtitleRenderer {
         // 在三档基准字号基础上按长度自动缩小（下限 30），
         // 实在超长显示最后部分（尾部），不出现省略号。
         let fittedTranslated = fitText(
-            translated, baseSize: fontSize.translatedPointSize, minSize: 30,
-            weight: .semibold, width: textWidth, maxLines: 3,
-            maxHeight: translatedHeight, lineSpacing: 5
+            translated,
+            baseSize: fontSize.translatedPointSize * fontScale,
+            minSize: 30 * fontScale, weight: .semibold, width: textWidth,
+            maxLines: 3, maxHeight: translatedHeight,
+            lineSpacing: 5 * fontScale
         )
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
-        translatedStyle.lineSpacing = 5
+        translatedStyle.lineSpacing = 5 * fontScale
         translatedStyle.lineBreakMode = .byWordWrapping
         let translatedAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: fittedTranslated.size, weight: .semibold),
@@ -782,29 +875,29 @@ enum SubtitleRenderer {
                 rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1)
             ).fill()
             let tagAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 18, weight: .semibold),
+                .font: UIFont.systemFont(ofSize: 18 * fontScale, weight: .semibold),
                 .foregroundColor: UIColor(white: 0.45, alpha: 1),
             ]
             ("屏幕评论" as NSString).draw(
-                at: CGPoint(x: padding, y: dividerY + 8),
+                at: CGPoint(x: padding, y: dividerY + 8 * layoutScale),
                 withAttributes: tagAttrs
             )
             let lines = Array(screenLines.prefix(2))
-            let commentsY = dividerY + 36
-            let commentsHeight = size.height - commentsY - 10
+            let commentsY = dividerY + 36 * layoutScale
+            let commentsHeight = size.height - commentsY - 10 * layoutScale
             let perLineHeight = lines.count > 1
                 ? (commentsHeight - 4) / 2
                 : commentsHeight
             var lineY = commentsY
             for line in lines {
                 let fitted = fitText(
-                    line, baseSize: 20, minSize: 17, weight: .regular,
-                    width: textWidth, maxLines: 2, maxHeight: perLineHeight,
-                    lineSpacing: 2
+                    line, baseSize: 20 * fontScale, minSize: 17 * fontScale,
+                    weight: .regular, width: textWidth, maxLines: 2,
+                    maxHeight: perLineHeight, lineSpacing: 2 * fontScale
                 )
                 let screenStyle = NSMutableParagraphStyle()
                 screenStyle.alignment = .left
-                screenStyle.lineSpacing = 2
+                screenStyle.lineSpacing = 2 * fontScale
                 screenStyle.lineBreakMode = .byWordWrapping
                 let screenAttrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.systemFont(ofSize: fitted.size),

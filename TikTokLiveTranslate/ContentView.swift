@@ -61,7 +61,12 @@ struct ContentView: View {
                         }
                         mainShareButton
                         subtitlePreview
-                        actionRow
+                        VStack(spacing: 10) {
+                            actionRow
+                            Text("字幕小窗可双指缩放 · 大小在设置里调")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.textTertiary)
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
@@ -74,7 +79,10 @@ struct ContentView: View {
                 // 启动直接失败（1.1 真机 Failed to start）。固定右下角
                 // 小窗既是源层，也能当字幕预览看。
                 PiPSourceView(pip: pip)
-                    .frame(width: 180, height: 108)
+                    .frame(
+                        width: pip.windowSize.sourceViewSize.width,
+                        height: pip.windowSize.sourceViewSize.height
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -679,6 +687,19 @@ struct ContentView: View {
 
     private var settingsRow: some View {
         VStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                settingLabel(
+                    "字幕窗大小",
+                    "选小一点更不挡画面；飘在 TikTok 上还能双指捏合缩放，想多小就多小"
+                )
+                Picker("字幕窗大小", selection: $pip.windowSize) {
+                    ForEach(SubtitleWindowSize.allCases) { size in
+                        Text(size.rawValue).tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            rowDivider
             HStack {
                 Text("字幕字号")
                     .font(.system(size: 15, weight: .medium))
