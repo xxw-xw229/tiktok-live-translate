@@ -10,7 +10,7 @@ import VideoToolbox
 /// 职责两件，都是轻活：
 /// 1. 把系统声音（.audioApp，也就是 TikTok 直播的声音）转成
 ///    16kHz 单声道 Int16，写进 App Group 共享环形缓冲（主线）；
-/// 2. 每秒抽一帧屏幕画面，降分辨率压缩成 JPEG 写进共享容器，
+/// 2. 每 0.5 秒抽一帧屏幕画面，降分辨率压缩成 JPEG 写进共享容器，
 ///    主 App 读去 OCR 翻评论/标题（副线，失败不影响声音）。
 ///
 /// 为什么不在这里做识别/翻译/OCR：Broadcast 扩展内存上限约 50MB，
@@ -29,7 +29,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         interleaved: true
     )
     private var lastLevelWrite = Date.distantPast
-    /// 上次抽帧时间：画面每秒最多抽 1 帧，评论够跟、扩展不撑爆。
+    /// 上次抽帧时间：画面每 0.5 秒最多抽 1 帧，评论跟得快、扩展不撑爆。
     private var lastFrameCapture = Date.distantPast
     /// 独立心跳定时器：主播不说话、没有音频帧时也要证明扩展还活着。
     /// 原来心跳只挂在音频帧上，静音久了主 App 会误判扩展死了。
@@ -88,7 +88,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
                                       with sampleBufferType: RPSampleBufferType) {
-        // 画面帧：每秒抽 1 帧给主 App OCR 翻评论（副线，失败不影响声音）。
+        // 画面帧：每 0.5 秒抽 1 帧给主 App OCR 翻评论（副线，失败不影响声音）。
         if sampleBufferType == .video {
             captureScreenFrameIfNeeded(sampleBuffer)
             return
@@ -116,13 +116,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - 屏幕抽帧（副线：给主 App OCR 翻评论/标题）
 
-    /// 每秒抽 1 帧：降到宽 900 压缩 JPEG，原子写共享容器 + 时间戳。
+    /// 每 0.5 秒抽 1 帧：降到宽 900 压缩 JPEG，原子写共享容器 + 时间戳。
     /// 扩展里不做 OCR、不加载模型，处理完立刻释放，守约 50MB 上限；
     /// 任何一步失败直接放弃这一帧，绝不影响音频主线。
     /// 屏幕文字开关关掉时不抽帧省电（默认开，没设置过按开）。
     private func captureScreenFrameIfNeeded(_ sampleBuffer: CMSampleBuffer) {
         let now = Date()
-        guard now.timeIntervalSince(lastFrameCapture) >= 1 else { return }
+        guard now.timeIntervalSince(lastFrameCapture) >= 0.5 else { return }
         lastFrameCapture = now
         SharedConfig.sharedDefaults?.synchronize()
         guard SharedConfig.screenTextEnabled,
