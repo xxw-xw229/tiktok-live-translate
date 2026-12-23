@@ -220,17 +220,41 @@ struct SourceLanguage: Identifiable, Hashable {
         SourceLanguage(id: "es-ES", displayName: "西班牙文", translationCode: "es"),
         SourceLanguage(id: "th-TH", displayName: "泰文", translationCode: "th"),
         SourceLanguage(id: "vi-VN", displayName: "越南文", translationCode: "vi"),
+        SourceLanguage(id: "id-ID", displayName: "印度尼西亚文", translationCode: "id"),
+        SourceLanguage(id: "ms-MY", displayName: "马来文", translationCode: "ms"),
+        SourceLanguage(id: "fil-PH", displayName: "菲律宾文", translationCode: "fil"),
         SourceLanguage(id: "fr-FR", displayName: "法文", translationCode: "fr"),
         SourceLanguage(id: "de-DE", displayName: "德文", translationCode: "de"),
+        SourceLanguage(id: "pt-BR", displayName: "葡萄牙文", translationCode: "pt"),
+        SourceLanguage(id: "ru-RU", displayName: "俄文", translationCode: "ru"),
+        SourceLanguage(id: "ar-SA", displayName: "阿拉伯文", translationCode: "ar"),
+        SourceLanguage(id: "hi-IN", displayName: "印地文", translationCode: "hi"),
+        SourceLanguage(id: "my-MM", displayName: "缅甸文", translationCode: "my"),
+        SourceLanguage(id: "km-KH", displayName: "高棉文", translationCode: "km"),
+        SourceLanguage(id: "lo-LA", displayName: "老挝文", translationCode: "lo"),
     ]
 
     static let fallback = all[0]
 
     /// 自动识别第一梯队：开播先英/日/韩/西四路并行探测，
     /// 比出字量和置信度，赢家锁定单路跑（省电不卡）。
-    static let probePrimary: [SourceLanguage] = Array(all.prefix(4))
-    /// 第二梯队：第一梯队没探出结果再探泰/越/法/德。
-    static let probeSecondary: [SourceLanguage] = Array(all.suffix(4))
+    static let probePrimary: [SourceLanguage] = ["en-US", "ja-JP", "ko-KR", "es-ES"].map { by(id: $0) }
+    /// 第二梯队：东南亚优先，探泰/越/印尼/马来。
+    static let probeSecondary: [SourceLanguage] = ["th-TH", "vi-VN", "id-ID", "ms-MY"].map { by(id: $0) }
+    /// 第三梯队：菲律宾/法/德/葡/俄/阿/印地/缅/高棉/老挝。
+    /// 不是所有语言苹果识别都支持，不支持的路运行时跳过（见引擎）。
+    static let probeTertiary: [SourceLanguage] = ["fil-PH", "fr-FR", "de-DE", "pt-BR",
+                                                  "ru-RU", "ar-SA", "hi-IN", "my-MM",
+                                                  "km-KH", "lo-LA"].map { by(id: $0) }
+
+    /// 按梯队序号取探测语言：0 第一、1 第二、2 第三。
+    static func probeTier(_ tier: Int) -> [SourceLanguage] {
+        switch tier {
+        case 0: return probePrimary
+        case 1: return probeSecondary
+        default: return probeTertiary
+        }
+    }
 
     /// 探测评分权重：日/韩/泰一句话字数天然比英文少，
     /// 不加权会永远输给英文的乱识别。按字均信息量粗调。
@@ -239,6 +263,8 @@ struct SourceLanguage: Identifiable, Hashable {
         case "ja-JP": return 1.8
         case "ko-KR": return 1.6
         case "th-TH": return 1.4
+        case "my-MM", "km-KH", "lo-LA": return 1.4
+        case "ar-SA", "hi-IN": return 1.2
         case "vi-VN": return 1.1
         default: return 1.0
         }
