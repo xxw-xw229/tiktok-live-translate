@@ -1,38 +1,77 @@
 import ReplayKit
 import SwiftUI
 import Translation
+import UIKit
 
-/// 主界面：一眼会用。
-/// 1. 选主播语言；2. 点开始；3. 点系统共享按钮选「直播翻译」；
-/// 4. 切到 TikTok 进直播间，字幕窗飘在 TikTok 上。
+/// 主界面：一眼会用，每个按键都有中文标注。
+/// ① 选主播语言 → ② 点蓝色大按钮开始共享（弹窗选「直播翻译」）
+/// → ③ 自动跳到 TikTok，字幕小窗飘在直播画面上。
+///
+/// 说明：iOS 不允许把字幕注入 TikTok 内部，能做到最接近自动的是：
+/// 共享一确认连接，字幕窗自动飘出，并自动打开 TikTok。
 struct ContentView: View {
     @StateObject private var engine = TranscriptionEngine()
     @StateObject private var pip = SubtitlePictureInPicture()
     @State private var selectedLanguageID: String =
         SharedConfig.sharedDefaults?.string(forKey: SharedConfig.sourceLanguageKey)
         ?? SourceLanguage.fallback.id
+    /// 最近用过的语言排前面。
+    @State private var recentLanguageIDs: [String] =
+        UserDefaults.standard.stringArray(forKey: "settings.recentLanguages") ?? []
     @State private var translationConfig: TranslationSession.Configuration?
-    @State private var started = false
-
-    /// Broadcast 扩展的 bundle id，系统共享面板靠它找到我们的扩展。
-    private let broadcastExtensionBundleID = "com.xiaoxie.TikTokLiveTranslate.BroadcastExtension"
+    @State private var broadcastWasRunning = false
+    @State private var autoOpenedThisBroadcast = false
+    @State private var showSelfCheck = false
+    @State private var copiedHint = ""
+    /// 点开始共享后自动打开 TikTok，默认开。
+    @AppStorage("settings.autoOpenTikTok") private var autoOpenTikTok = true
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                statusCard
-                languagePicker
-                subtitlePreview
-                controls
-                steps
-                Spacer()
+            ScrollView {
+                VStack(spacing: 16) {
+                    statusCard
+                    if engine.speechPermissionDenied {
+                        permissionBanner
+                    }
+                    step1Language
+                    step2Share
+                    step3TikTok
+                    subtitlePreview
+                    bottomButtons
+                    settingsRow
+                    if showSelfCheck {
+                        selfCheckCard
+                    }
+                    if !engine.history.isEmpty {
+                        historyCard
+                    }
+                    diagnostics
+                }
+                .padding()
             }
-            .padding()
             .navigationTitle("直播翻译")
         }
-        // 首次使用时触发系统下载语言包（识别/翻译都要）。
+        .onAppear {
+            engine.sourceLanguage = SourceLanguage.by(id: selectedLanguageID)
+            pip.languageLabel = "\(SourceLanguage.by(id: selectedLanguageID).displayName)→中文"
+            prepareLanguagePack()
+            engine.start()
+            pip.update(original: "", translated: "正在听…")
+        }
+        // 首次使用时触发系统下载语言包，并把状态显示出来，不吞错误。
         .translationTask(translationConfig) { session in
-            try? await session.prepareTranslation()
+            await MainActor.run {
+                engine.languagePackText = "语言包检查/下载中…（第一次要联网等一会儿）"
+            }
+            do {
+                try await session.prepareTranslation()
+                await MainActor.run { engine.languagePackText = "翻译语言包已就绪" }
+            } catch {
+                await MainActor.run {
+                    engine.languagePackText = "翻译语言包没就绪：联网后再选一次语言"
+                }
+            }
         }
         .onChange(of: engine.translatedText) { _, _ in
             pip.update(original: engine.originalText, translated: engine.translatedText)
@@ -40,53 +79,271 @@ struct ContentView: View {
         .onChange(of: engine.originalText) { _, _ in
             pip.update(original: engine.originalText, translated: engine.translatedText)
         }
+        .onChange(of: engine.isBroadcastRunning) { _, running in
+            if running {
+                broadcastWasRunning = true
+                // 共享确认连接：先把字幕窗飘出来，再自动跳 TikTok。
+                pip.start()
+                if autoOpenTikTok, !autoOpenedThisBroadcast {
+                    autoOpenedThisBroadcast = true
+                    openTikTokAfterDelay()
+                }
+            } else {
+                autoOpenedThisBroadcast = false
+            }
+        }
+    }
+
+    // MARK: - 顶部状态：四态大字
+
+    private var statusTitle: String {
+        if engine.speechPermissionDenied {
+            return "语音识别没权限，去设置打开"
+        }
+        if !engine.isRunning {
+            return "还没开始，先选语言再开始共享"
+        }
+        if engine.isBroadcastRunning {
+            return engine.originalText.isEmpty
+                ? "正在听，去直播间说话出字"
+                : "翻译中，窗飘在 TikTok 上"
+        }
+        if broadcastWasRunning {
+            return "共享停了，点开始重新来"
+        }
+        return "还没开始，先选语言再开始共享"
+    }
+
+    private var statusColor: Color {
+        if engine.speechPermissionDenied { return .red }
+        if !engine.isRunning { return .gray }
+        if engine.isBroadcastRunning {
+            return engine.originalText.isEmpty ? .orange : .green
+        }
+        return broadcastWasRunning ? .red : .gray
     }
 
     private var statusCard: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(engine.isBroadcastRunning ? Color.green : Color.orange)
-                .frame(width: 12, height: 12)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 14, height: 14)
+                Text(statusTitle)
+                    .font(.title3.bold())
+                Spacer()
+            }
             Text(engine.statusText)
-                .font(.headline)
-            Spacer()
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
         .padding()
-        .background(Color.secondary.opacity(0.12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(statusColor.opacity(0.14))
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    private var languagePicker: some View {
+    private var permissionBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("主播说什么语言").font(.subheadline).foregroundStyle(.secondary)
-            Picker("主播语言", selection: $selectedLanguageID) {
-                ForEach(SourceLanguage.all) { language in
-                    Text(language.displayName).tag(language.id)
+            Text("语音识别权限没打开，字幕出不来。")
+                .font(.headline)
+            Text("点下面按钮去设置，在「隐私与安全性 → 语音识别」里打开「直播翻译」。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                Text("去设置打开语音识别")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding()
+        .background(Color.red.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - 第 1 步：选语言（大按钮网格，常用排前）
+
+    private var orderedLanguages: [SourceLanguage] {
+        let recent = recentLanguageIDs.compactMap { id in
+            SourceLanguage.all.first(where: { $0.id == id })
+        }
+        let rest = SourceLanguage.all.filter { !recentLanguageIDs.contains($0.id) }
+        return recent + rest
+    }
+
+    private var step1Language: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("① 选主播语言")
+                .font(.headline)
+            Text("主播说什么选什么，选中的会变亮")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
+                spacing: 10
+            ) {
+                ForEach(orderedLanguages) { language in
+                    Button {
+                        selectLanguage(language)
+                    } label: {
+                        Text(language.displayName)
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                selectedLanguageID == language.id
+                                    ? Color.blue
+                                    : Color.secondary.opacity(0.15)
+                            )
+                            .foregroundStyle(
+                                selectedLanguageID == language.id ? Color.white : Color.primary
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .onChange(of: selectedLanguageID) { _, newValue in
-                engine.sourceLanguage = SourceLanguage.by(id: newValue)
-                prepareLanguagePack()
+        }
+        .padding()
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func selectLanguage(_ language: SourceLanguage) {
+        selectedLanguageID = language.id
+        recentLanguageIDs.removeAll { $0 == language.id }
+        recentLanguageIDs.insert(language.id, at: 0)
+        UserDefaults.standard.set(recentLanguageIDs, forKey: "settings.recentLanguages")
+        engine.sourceLanguage = language
+        pip.languageLabel = "\(language.displayName)→中文"
+        prepareLanguagePack()
+        if !engine.isRunning {
+            engine.start()
+        }
+    }
+
+    // MARK: - 第 2 步：开始共享（全屏最大最亮的蓝色大按钮）
+
+    private var step2Share: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(Color.blue)
+                VStack(spacing: 4) {
+                    Text(engine.isBroadcastRunning ? "② 共享已开始 ✓" : "② 点这里开始共享")
+                        .font(.title2.bold())
+                        .foregroundStyle(.white)
+                    Text("点完弹窗选「直播翻译」，再点「开始录制」")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                    Text(autoOpenTikTok
+                         ? "开始后会自动跳到 TikTok，字幕窗飘在上面"
+                         : "开始后自己切到 TikTok，字幕窗飘在上面")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(.vertical, 16)
+                // 系统共享按钮覆盖在整个蓝色大按钮上，点哪里都算点它。
+                // 原来只有一个看不见的小图标，用户找不到（2026-12-24 真机）。
+                BroadcastPickerView(
+                    preferredExtension: SharedConfig.broadcastExtensionBundleID
+                )
+                .opacity(0.06)
+            }
+            .frame(height: 104)
+            Text("这是苹果规定的确认动作，每次开始都要点一次，绕不过去。红色提示是系统在共享，正常现象。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    // MARK: - 第 3 步：去 TikTok
+
+    private var step3TikTok: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("③ 去 TikTok 看直播")
+                    .font(.headline)
+                Text(autoOpenTikTok
+                     ? "共享开始后自动跳过去，字幕小窗自动飘在直播画面上，能拖动"
+                     : "切到 TikTok 进直播间，字幕小窗飘在直播画面上，能拖动")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                pip.start()
+                openTikTok()
+            } label: {
+                Text("打开\nTikTok")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding()
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func openTikTokAfterDelay() {
+        // 等字幕窗先飘出来（约 1.2 秒）再跳走，确保跳走前窗已启动。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard engine.isBroadcastRunning else { return }
+            openTikTok()
+        }
+    }
+
+    private func openTikTok() {
+        let candidates = ["tiktok://", "snssdk1233://", "https://www.tiktok.com"]
+        openFirstAvailable(candidates)
+    }
+
+    private func openFirstAvailable(_ candidates: [String]) {
+        guard let first = candidates.first, let url = URL(string: first) else { return }
+        DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:]) { success in
+                if !success, candidates.count > 1 {
+                    DispatchQueue.main.async {
+                        openFirstAvailable(Array(candidates.dropFirst()))
+                    }
+                }
             }
         }
     }
 
+    // MARK: - 中文字幕框（不留空白）
+
     private var subtitlePreview: some View {
-        ZStack {
-            PiPSourceView(pip: pip)
-                .frame(height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-            if !started {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("中文字幕")
+                .font(.headline)
+            ZStack {
+                PiPSourceView(pip: pip)
+                    .frame(height: 190)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
                 VStack(spacing: 8) {
                     Text(engine.translatedText)
                         .font(.title3.bold())
+                        .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                    if !engine.originalText.isEmpty {
+                        .shadow(radius: 4)
+                    if pip.bilingual, !engine.originalText.isEmpty {
                         Text(engine.originalText)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.8))
                             .multilineTextAlignment(.center)
+                            .shadow(radius: 4)
                     }
                 }
                 .padding()
@@ -94,65 +351,253 @@ struct ContentView: View {
         }
     }
 
-    private var controls: some View {
-        VStack(spacing: 14) {
-            if !started {
+    // MARK: - 底部按键：每个都有中文标注
+
+    private var bottomButtons: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
                 Button {
-                    startAll()
+                    pip.start()
                 } label: {
-                    Text("开始翻译")
-                        .font(.title3.bold())
+                    Text("飘出字幕窗")
+                        .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                 }
-                .buttonStyle(.borderedProminent)
-            } else {
-                // 系统屏幕共享按钮：点它，在弹窗里选「直播翻译」再点开始直播。
-                // 这是 iOS 规定动作，每次开始都要确认一次，绕不过去。
-                BroadcastPickerView(preferredExtension: broadcastExtensionBundleID)
-                    .frame(height: 52)
-                Text("点上面按钮，选「直播翻译」，再点「开始直播」，然后切到 TikTok 进直播间")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                .buttonStyle(.bordered)
+
+                Button {
+                    showSelfCheck.toggle()
+                } label: {
+                    Text("检查一下")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+            }
+            if engine.isRunning {
                 Button(role: .destructive) {
                     stopAll()
                 } label: {
-                    Text("停止")
+                    Text("停止翻译")
+                        .font(.headline)
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                 }
                 .buttonStyle(.bordered)
+                Text("停止后还要在状态栏/灵动岛点一下，停掉屏幕共享")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    engine.start()
+                    pip.update(original: "", translated: "正在听…")
+                } label: {
+                    Text("重新开始翻译")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
     }
 
-    private var steps: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("用法").font(.headline)
-            Text("1. 选主播语言，点「开始翻译」")
-            Text("2. 点共享按钮，选「直播翻译」开始")
-            Text("3. 切到 TikTok 进直播间，字幕窗飘在画面上")
-            Text("4. 字幕窗能拖动；不用了点窗上的关闭，或回这里点停止")
-            Text("戴耳机也能用，不用开外放。红色状态栏是系统在共享屏幕，正常现象。")
-                .foregroundStyle(.secondary)
-        }
-        .font(.subheadline)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func startAll() {
-        started = true
-        engine.sourceLanguage = SourceLanguage.by(id: selectedLanguageID)
-        prepareLanguagePack()
-        engine.start()
-        pip.update(original: "", translated: "字幕准备中…")
-        pip.start()
-    }
-
     private func stopAll() {
-        started = false
         engine.stop()
         pip.stop()
+    }
+
+    // MARK: - 常用设置：字号 / 双语 / 自动打开 TikTok
+
+    private var settingsRow: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("字幕字号")
+                    .font(.headline)
+                Spacer()
+                Picker("字幕字号", selection: $pip.fontSize) {
+                    ForEach(SubtitleFontSize.allCases) { size in
+                        Text(size.rawValue).tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+            }
+            Toggle(isOn: $pip.bilingual) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("双语字幕")
+                        .font(.headline)
+                    Text("中文下面带一行原文；关掉只显示中文")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: $autoOpenTikTok) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动打开 TikTok")
+                        .font(.headline)
+                    Text("点开始共享后，字幕窗飘出并自动跳到 TikTok")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding()
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - 一键检查：逐项打勾，卡哪显示哪
+
+    private struct CheckItem: Identifiable {
+        let id = UUID()
+        let title: String
+        let ok: Bool
+        let hint: String
+    }
+
+    private var checkItems: [CheckItem] {
+        [
+            CheckItem(
+                title: "语音识别权限",
+                ok: !engine.speechPermissionDenied,
+                hint: engine.speechPermissionDenied
+                    ? "去设置 → 隐私与安全性 → 语音识别，打开直播翻译"
+                    : "已允许"
+            ),
+            CheckItem(
+                title: "翻译语言包",
+                ok: engine.languagePackText.contains("已就绪"),
+                hint: engine.languagePackText
+            ),
+            CheckItem(
+                title: "共享连接（扩展心跳）",
+                ok: engine.isBroadcastRunning,
+                hint: engine.isBroadcastRunning
+                    ? engine.heartbeatText
+                    : "点蓝色大按钮开始共享，弹窗选直播翻译"
+            ),
+            CheckItem(
+                title: "听到直播声音",
+                ok: engine.audioLevel > 0.01 || !engine.originalText.isEmpty,
+                hint: engine.audioLevel > 0.01 || !engine.originalText.isEmpty
+                    ? "有声音进来"
+                    : "进 TikTok 直播间确认有声音、没静音，等几秒再看"
+            ),
+            CheckItem(
+                title: "字幕窗飘出",
+                ok: pip.isActive,
+                hint: pip.isActive ? "已飘出" : pip.stateText
+            ),
+            CheckItem(
+                title: "共享通道（App Group）",
+                ok: SharedConfig.sharedContainerURL != nil,
+                hint: SharedConfig.diagnosticText
+            ),
+        ]
+    }
+
+    private var selfCheckCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("检查一下")
+                .font(.headline)
+            ForEach(checkItems) { item in
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: item.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(item.ok ? Color.green : Color.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.subheadline.bold())
+                        Text(item.hint)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - 最近字幕：回看 + 复制
+
+    private var historyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("最近字幕")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    let text = engine.history.reversed()
+                        .map { "\($0.translated)\n\($0.original)" }
+                        .joined(separator: "\n")
+                    UIPasteboard.general.string = text
+                    copiedHint = "已复制"
+                } label: {
+                    Text(copiedHint.isEmpty ? "复制最近字幕" : copiedHint)
+                        .font(.subheadline.bold())
+                }
+            }
+            ForEach(engine.history.prefix(5)) { entry in
+                Button {
+                    UIPasteboard.general.string = entry.translated
+                    copiedHint = "已复制一句"
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.translated)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        Text(entry.original)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+            }
+            Text("点一句复制中文，点右上复制全部")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - 诊断行：出问题一眼定位
+
+    private var diagnostics: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("声音")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: min(1, engine.audioLevel))
+                    .frame(maxWidth: 140)
+                Text(engine.audioLevel > 0.01 ? "有声音" : "没声音")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            Text("\(engine.heartbeatText) · \(engine.recognitionStateText) · \(pip.stateText)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("\(engine.languagePackText) · \(SharedConfig.diagnosticText)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("戴耳机也能用，不用开外放。本软件只听直播声音，不录你说话。字幕会比主播晚几秒，正常。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func prepareLanguagePack() {
@@ -181,16 +626,49 @@ struct PiPSourceView: UIViewRepresentable {
 }
 
 /// 系统广播选择按钮（RPSystemBroadcastPickerView 的 SwiftUI 包装）。
+/// 覆盖在蓝色大按钮上：把内部按钮撑满整个区域，点大按钮哪里都触发；
+/// 图标调成白色并由外层降透明度，中文标注在下层看得清。
 struct BroadcastPickerView: UIViewRepresentable {
     let preferredExtension: String
 
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 60, height: 60))
+        let picker = RPSystemBroadcastPickerView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 104)
+        )
         picker.preferredExtension = preferredExtension
         // 不显示麦克风开关：我们只抓系统声音，不录小谢的声音。
         picker.showsMicrophoneButton = false
+        picker.tintColor = .white
+        picker.backgroundColor = .clear
+        stretchInnerButton(of: picker)
         return picker
     }
 
-    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
+        uiView.preferredExtension = preferredExtension
+        stretchInnerButton(of: uiView)
+    }
+
+    /// 系统 picker 内部是一个居中的小按钮，把它撑满整个大按钮区域，
+    /// 这样点蓝色大按钮的任何位置都能弹出共享窗口。
+    private func stretchInnerButton(of picker: RPSystemBroadcastPickerView) {
+        DispatchQueue.main.async {
+            for button in Self.allButtons(in: picker) {
+                button.frame = picker.bounds
+                button.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                button.tintColor = .white
+            }
+        }
+    }
+
+    private static func allButtons(in view: UIView) -> [UIButton] {
+        var result: [UIButton] = []
+        for subview in view.subviews {
+            if let button = subview as? UIButton {
+                result.append(button)
+            }
+            result.append(contentsOf: allButtons(in: subview))
+        }
+        return result
+    }
 }
