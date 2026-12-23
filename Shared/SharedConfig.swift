@@ -242,11 +242,11 @@ struct SourceLanguage: Identifiable, Hashable {
         SourceLanguage(id: "en-US", displayName: "英文", translationCode: "en"),
         SourceLanguage(id: "ja-JP", displayName: "日文", translationCode: "ja"),
         SourceLanguage(id: "ko-KR", displayName: "韩文", translationCode: "ko"),
-        SourceLanguage(id: "es-ES", displayName: "西班牙文", translationCode: "es"),
         SourceLanguage(id: "th-TH", displayName: "泰文", translationCode: "th"),
         SourceLanguage(id: "vi-VN", displayName: "越南文", translationCode: "vi"),
         SourceLanguage(id: "id-ID", displayName: "印度尼西亚文", translationCode: "id"),
         SourceLanguage(id: "ms-MY", displayName: "马来文", translationCode: "ms"),
+        SourceLanguage(id: "es-ES", displayName: "西班牙文", translationCode: "es"),
         SourceLanguage(id: "fr-FR", displayName: "法文", translationCode: "fr"),
         SourceLanguage(id: "de-DE", displayName: "德文", translationCode: "de"),
         SourceLanguage(id: "pt-BR", displayName: "葡萄牙文", translationCode: "pt"),
@@ -256,6 +256,22 @@ struct SourceLanguage: Identifiable, Hashable {
         SourceLanguage(id: "my-MM", displayName: "缅甸文", translationCode: "my"),
         SourceLanguage(id: "km-KH", displayName: "高棉文", translationCode: "km"),
         SourceLanguage(id: "lo-LA", displayName: "老挝文", translationCode: "lo"),
+        SourceLanguage(id: "it-IT", displayName: "意大利文", translationCode: "it"),
+        SourceLanguage(id: "nl-NL", displayName: "荷兰文", translationCode: "nl"),
+        SourceLanguage(id: "tr-TR", displayName: "土耳其文", translationCode: "tr"),
+        SourceLanguage(id: "pl-PL", displayName: "波兰文", translationCode: "pl"),
+        SourceLanguage(id: "uk-UA", displayName: "乌克兰文", translationCode: "uk"),
+        SourceLanguage(id: "sv-SE", displayName: "瑞典文", translationCode: "sv"),
+        SourceLanguage(id: "nb-NO", displayName: "挪威文", translationCode: "nb"),
+        SourceLanguage(id: "da-DK", displayName: "丹麦文", translationCode: "da"),
+        SourceLanguage(id: "fi-FI", displayName: "芬兰文", translationCode: "fi"),
+        SourceLanguage(id: "cs-CZ", displayName: "捷克文", translationCode: "cs"),
+        SourceLanguage(id: "el-GR", displayName: "希腊文", translationCode: "el"),
+        SourceLanguage(id: "he-IL", displayName: "希伯来文", translationCode: "he"),
+        SourceLanguage(id: "fa-IR", displayName: "波斯文", translationCode: "fa"),
+        SourceLanguage(id: "ur-PK", displayName: "乌尔都文", translationCode: "ur"),
+        SourceLanguage(id: "bn-IN", displayName: "孟加拉文", translationCode: "bn"),
+        SourceLanguage(id: "ta-IN", displayName: "泰米尔文", translationCode: "ta"),
     ]
 
     static let fallback = all[0]
@@ -270,13 +286,28 @@ struct SourceLanguage: Identifiable, Hashable {
     static let probeTertiary: [SourceLanguage] = ["fr-FR", "de-DE", "pt-BR",
                                                   "ru-RU", "ar-SA", "hi-IN", "my-MM",
                                                   "km-KH", "lo-LA"].map { by(id: $0) }
+    /// 第四梯队：意/荷/土/波兰/乌克兰/瑞典/挪威/丹麦。
+    /// 新增语言只放后段，不拖慢英文和东南亚锁定。
+    static let probeQuaternary: [SourceLanguage] = ["it-IT", "nl-NL", "tr-TR",
+                                                    "pl-PL", "uk-UA", "sv-SE",
+                                                    "nb-NO", "da-DK"].map { by(id: $0) }
+    /// 第五梯队：芬兰/捷克/希腊/希伯来/波斯/乌尔都/孟加拉/泰米尔。
+    /// 苹果识别或翻译不支持的路运行时优雅跳过，不崩溃。
+    static let probeQuinary: [SourceLanguage] = ["fi-FI", "cs-CZ", "el-GR",
+                                                 "he-IL", "fa-IR", "ur-PK",
+                                                 "bn-IN", "ta-IN"].map { by(id: $0) }
 
-    /// 按梯队序号取探测语言：0 第一、1 第二、2 第三。
+    /// 探测梯队总数（0...4）。
+    static let probeTierCount = 5
+
+    /// 按梯队序号取探测语言：0 第一、1 第二、2 第三、3 第四、4 第五。
     static func probeTier(_ tier: Int) -> [SourceLanguage] {
         switch tier {
         case 0: return probePrimary
         case 1: return probeSecondary
-        default: return probeTertiary
+        case 2: return probeTertiary
+        case 3: return probeQuaternary
+        default: return probeQuinary
         }
     }
 
@@ -288,7 +319,8 @@ struct SourceLanguage: Identifiable, Hashable {
         case "ko-KR": return 1.6
         case "th-TH": return 1.4
         case "my-MM", "km-KH", "lo-LA": return 1.4
-        case "ar-SA", "hi-IN": return 1.2
+        case "ar-SA", "hi-IN", "el-GR", "he-IL", "fa-IR", "ur-PK",
+             "bn-IN", "ta-IN": return 1.2
         case "vi-VN": return 1.1
         default: return 1.0
         }
