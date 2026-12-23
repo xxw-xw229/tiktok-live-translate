@@ -3,7 +3,8 @@ import SwiftUI
 import Translation
 import UIKit
 
-/// 主界面（高级版视觉）：复杂中透露简单——第一屏只看三步，
+/// 主界面（2.1 高级版视觉）：近黑底、白主按钮、细线分隔、大留白，
+/// 单一克制青绿主色只点在小处；第一屏只看三步，
 /// 诊断/检查/手动语言都收在第二层。深灰层次底、一个克制的蓝青主色、
 /// 大圆角细描边卡片、字号层级拉开，不用霓虹发光。
 /// ① 自动识别语言（默认，不用选）→ ② 点大按钮开始共享
@@ -35,6 +36,8 @@ struct ContentView: View {
     @AppStorage("settings.screenText") private var screenTextEnabled = true
     /// 手动选语言兜底区是否展开（第二层，一般不用）。
     @State private var showManualLanguages = false
+    /// 诊断小字区默认收起（第二层），出问题时点开定位。
+    @State private var showDiagnostics = false
 
     var body: some View {
         NavigationStack {
@@ -48,7 +51,7 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 18) {
+                    VStack(spacing: 28) {
                         header
                         statusCard
                         if engine.speechPermissionDenied {
@@ -79,13 +82,12 @@ struct ContentView: View {
                 // 启动直接失败（1.1 真机 Failed to start）。固定右下角
                 // 小窗既是源层，也能当字幕预览看。
                 PiPSourceView(pip: pip)
-                    .frame(width: 168, height: 95)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .frame(width: 180, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
                     )
-                    .shadow(color: .black.opacity(0.45), radius: 16, x: 0, y: 8)
                     .padding(.trailing, 16)
                     .padding(.bottom, 16)
             }
@@ -159,16 +161,16 @@ struct ContentView: View {
     // MARK: - 顶部标题
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("直播翻译")
-                .font(.system(size: 34, weight: .bold))
+                .font(.system(size: 36, weight: .semibold))
                 .foregroundStyle(.white)
             Text("自动识别语言 · 实时中文字幕 · 屏幕评论翻译")
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 4)
+        .padding(.top, 12)
     }
 
     // MARK: - 顶部状态：四态大字
@@ -201,18 +203,13 @@ struct ContentView: View {
     }
 
     private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(statusColor.opacity(0.18))
-                        .frame(width: 20, height: 20)
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 9, height: 9)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
                 Text(statusTitle)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
             }
@@ -220,10 +217,13 @@ struct ContentView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.textSecondary)
                 .lineSpacing(3)
+                .padding(.leading, 17)
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
+                .padding(.top, 10)
         }
-        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle()
     }
 
     private var permissionBanner: some View {
@@ -242,10 +242,10 @@ struct ContentView: View {
             } label: {
                 Text("去设置打开语音识别")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
-                    .background(Theme.accentGradient)
+                    .background(Color.white)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -257,14 +257,12 @@ struct ContentView: View {
     // MARK: - 步骤标题（小圆圈编号 + 标题）
 
     private func stepHeader(number: String, title: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(number)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 24, height: 24)
-                .background(Circle().stroke(Theme.accent.opacity(0.55), lineWidth: 1.2))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
             Text(title)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
             Spacer()
         }
@@ -287,42 +285,32 @@ struct ContentView: View {
                 autoLanguage = true
                 showManualLanguages = false
             } label: {
-                VStack(spacing: 6) {
-                    Text(autoLanguage ? "自动识别 ✓ 不用选语言" : "点这里恢复自动识别")
-                        .font(.system(size: 19, weight: .semibold))
-                    Text(engine.detectedLanguageText)
-                        .font(.system(size: 13, weight: .medium))
-                        .opacity(0.85)
-                    Text("主播说英/日/韩/西/泰/越/法/德，自己听、自己切、翻成中文")
-                        .font(.system(size: 12))
-                        .opacity(0.7)
-                        .multilineTextAlignment(.center)
-                }
-                .foregroundStyle(autoLanguage ? Color.white : Theme.textSecondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
-                .padding(.horizontal, 16)
-                .background {
-                    if autoLanguage {
-                        Theme.accentGradient
-                    } else {
-                        Color.white.opacity(0.05)
+                HStack(spacing: 14) {
+                    Image(systemName: autoLanguage ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(autoLanguage ? Theme.accent : Theme.textTertiary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(autoLanguage ? "自动识别，不用选语言" : "点这里恢复自动识别")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text(engine.detectedLanguageText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.textSecondary)
+                        Text("主播说英/日/韩/西/泰/越/法/德，自己听、自己切、翻成中文")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
                     }
+                    Spacer()
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(18)
+                .background(Color.white.opacity(0.04))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(
-                            autoLanguage
-                                ? Color.white.opacity(0.18)
-                                : Color.white.opacity(0.09),
-                            lineWidth: 1
-                        )
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .shadow(
-                    color: autoLanguage ? Theme.accent.opacity(0.28) : .clear,
-                    radius: 16, x: 0, y: 8
-                )
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -358,12 +346,12 @@ struct ContentView: View {
                         } label: {
                             Text(language.displayName)
                                 .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(selected ? Color.white : Theme.textSecondary)
+                                .foregroundStyle(selected ? Color.black : Theme.textSecondary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
                                 .background {
                                     if selected {
-                                        Theme.accentGradient
+                                        Color.white
                                     } else {
                                         Color.white.opacity(0.05)
                                     }
@@ -387,8 +375,6 @@ struct ContentView: View {
                     .foregroundStyle(Theme.textTertiary)
             }
         }
-        .padding(20)
-        .cardStyle()
     }
 
     private func selectLanguage(_ language: SourceLanguage) {
@@ -420,29 +406,20 @@ struct ContentView: View {
     private var step2Share: some View {
         VStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(Theme.accentGradient)
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-                        Text("2")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().stroke(Color.white.opacity(0.65), lineWidth: 1.2))
-                        Text(engine.isBroadcastRunning ? "共享已开始 ✓" : "点这里开始共享")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(Color.white)
+                VStack(spacing: 5) {
+                    Text(engine.isBroadcastRunning ? "共享已开始 ✓" : "点这里开始共享")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundStyle(.black)
                     Text("点完弹窗选「直播翻译」，再点「开始录制」")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.black.opacity(0.55))
                     Text(autoOpenTikTok
                          ? "开始后会自动跳到 TikTok，字幕窗飘在上面"
                          : "开始后自己切到 TikTok，字幕窗飘在上面")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(.black.opacity(0.4))
                 }
                 .padding(.vertical, 20)
                 // 系统共享按钮覆盖在整个大按钮上，点哪里都算点它。
@@ -452,8 +429,7 @@ struct ContentView: View {
                 )
                 .opacity(0.06)
             }
-            .frame(height: 112)
-            .shadow(color: Theme.accent.opacity(0.3), radius: 20, x: 0, y: 10)
+            .frame(height: 104)
             Text("这是苹果规定的确认动作，每次开始都要点一次，绕不过去。红色提示是系统在共享，正常现象。")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary)
@@ -485,14 +461,12 @@ struct ContentView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
-                        .background(Theme.accentGradient)
+                        .background(Color.white.opacity(0.09))
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(20)
-        .cardStyle()
     }
 
     private func openTikTokAfterDelay() {
@@ -532,22 +506,13 @@ struct ContentView: View {
     private var subtitlePreview: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("中文字幕")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
             ZStack {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.09, green: 0.11, blue: 0.16),
-                                Color(red: 0.05, green: 0.06, blue: 0.09),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(Color.white.opacity(0.03))
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
                 VStack(spacing: 10) {
                     Text(engine.translatedText)
                         .font(.system(size: 24, weight: .semibold))
@@ -569,7 +534,7 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("屏幕 · 评论/标题")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.accentSoft)
+                                .foregroundStyle(Theme.textTertiary)
                             ForEach(Array(screenEngine.lines.enumerated()), id: \.offset) { _, line in
                                 Text(line)
                                     .font(.system(size: 14))
@@ -582,8 +547,7 @@ struct ContentView: View {
                 }
                 .padding(22)
             }
-            .frame(minHeight: 196)
-            .shadow(color: .black.opacity(0.35), radius: 18, x: 0, y: 10)
+            .frame(minHeight: 180)
             Text(screenEngine.statusText)
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary)
@@ -653,10 +617,10 @@ struct ContentView: View {
                 } label: {
                     Text("重新开始翻译")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(Theme.accentGradient)
+                        .background(Color.white)
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -765,7 +729,7 @@ struct ContentView: View {
             CheckItem(
                 title: "字幕窗飘出",
                 ok: pip.isActive,
-                hint: pip.isActive ? "已飘出" : pip.stateText
+                hint: pip.isActive ? "已飘出 · \(pip.frameDiagnosticText)" : "\(pip.stateText) · \(pip.frameDiagnosticText)"
             ),
             CheckItem(
                 title: "共享通道（App Group）",
@@ -836,7 +800,7 @@ struct ContentView: View {
                 } label: {
                     Text(copiedHint.isEmpty ? "复制最近字幕" : copiedHint)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.accentSoft)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -874,9 +838,23 @@ struct ContentView: View {
 
     private var diagnostics: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("诊断")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showDiagnostics.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("诊断（出问题时点开）")
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    Image(systemName: showDiagnostics ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(Theme.textTertiary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showDiagnostics {
             HStack(spacing: 10) {
                 Text("声音")
                     .font(.system(size: 12))
@@ -898,16 +876,16 @@ struct ContentView: View {
             }
             diagnosticLine("\(engine.heartbeatText) · \(engine.recognitionStateText) · \(pip.stateText)")
             diagnosticLine("\(pip.possibleText) · \(pip.audioSessionText)")
+            diagnosticLine(pip.frameDiagnosticText)
             diagnosticLine("\(engine.languagePackText) · \(SharedConfig.diagnosticText)")
             diagnosticLine("\(engine.detectedLanguageText) · \(screenEngine.statusText)（最近识别 \(screenEngine.lastLineCount) 行）")
             Text("戴耳机也能用，不用开外放。只听直播/视频声音，不录你说话；屏幕画面只在本机识别，不存不上传。字幕目标说完约1~2秒出中文，要先听到词才能识别，不是零延迟。")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary)
                 .lineSpacing(4)
+            }
         }
-        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle()
     }
 
     private func diagnosticLine(_ text: String) -> some View {
@@ -933,38 +911,29 @@ struct ContentView: View {
 // MARK: - 高级版视觉主题（只管样式，不碰逻辑）
 
 private enum Theme {
-    /// 深灰层次底（带冷灰蓝，不是纯黑）。
-    static let backgroundTop = Color(red: 0.075, green: 0.085, blue: 0.115)
-    static let backgroundBottom = Color(red: 0.038, green: 0.045, blue: 0.065)
-    /// 克制的蓝青主色，只用在主按钮和关键状态。
-    static let accent = Color(red: 0.16, green: 0.55, blue: 0.92)
-    static let accentSoft = Color(red: 0.45, green: 0.72, blue: 0.98)
-    static let accentGradient = LinearGradient(
-        colors: [
-            Color(red: 0.20, green: 0.58, blue: 0.94),
-            Color(red: 0.10, green: 0.42, blue: 0.84),
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-    static let textSecondary = Color.white.opacity(0.58)
-    static let textTertiary = Color.white.opacity(0.38)
-    static let success = Color(red: 0.30, green: 0.82, blue: 0.52)
-    static let warning = Color(red: 0.96, green: 0.70, blue: 0.28)
-    static let danger = Color(red: 0.96, green: 0.42, blue: 0.42)
+    /// 近黑底，几乎纯黑，只留一点纵深。
+    static let backgroundTop = Color(red: 0.045, green: 0.045, blue: 0.052)
+    static let backgroundBottom = Color(red: 0.012, green: 0.012, blue: 0.016)
+    /// 唯一主色：克制的青绿，只用在勾选、状态点、开关等小处。
+    /// 主按钮用白底黑字，不用彩色大板。
+    static let accent = Color(red: 0.36, green: 0.82, blue: 0.74)
+    static let textSecondary = Color.white.opacity(0.55)
+    static let textTertiary = Color.white.opacity(0.34)
+    static let success = Color(red: 0.36, green: 0.82, blue: 0.55)
+    static let warning = Color(red: 0.94, green: 0.70, blue: 0.30)
+    static let danger = Color(red: 0.94, green: 0.44, blue: 0.44)
 }
 
 private extension View {
-    /// 高级卡片：大圆角 + 极细描边 + 轻阴影，不发光。
-    func cardStyle(borderColor: Color = Color.white.opacity(0.08)) -> some View {
+    /// 克制卡片：大圆角 + 极细描边，无阴影不发光（只剩设置/检查/历史用）。
+    func cardStyle(borderColor: Color = Color.white.opacity(0.07)) -> some View {
         self
-            .background(Color.white.opacity(0.045))
+            .background(Color.white.opacity(0.03))
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .stroke(borderColor, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .shadow(color: .black.opacity(0.28), radius: 18, x: 0, y: 10)
     }
 }
 
@@ -974,7 +943,7 @@ struct PiPSourceView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
-        view.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1)
+        view.backgroundColor = UIColor(red: 0.055, green: 0.055, blue: 0.065, alpha: 1)
         pip.attach(to: view)
         return view
     }

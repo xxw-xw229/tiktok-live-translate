@@ -11,12 +11,12 @@ enum SubtitleFontSize: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// 画在 640x360 帧上的中文基准字号。
+    /// 画在 720x288 字幕条帧上的中文基准字号。
     var translatedPointSize: CGFloat {
         switch self {
-        case .small: return 36
-        case .medium: return 44
-        case .large: return 54
+        case .small: return 40
+        case .medium: return 48
+        case .large: return 56
         }
     }
 }
@@ -28,36 +28,54 @@ enum SubtitleFontSize: String, CaseIterable, Identifiable {
 /// 实现方式：AVPictureInPictureController + AVSampleBufferDisplayLayer，
 /// 把字幕文字画成一帧帧图片喂进去。不是播视频文件，是实时渲染字幕帧。
 ///
-/// 2026-12-24 真机问题：切到 TikTok 后字幕窗没飘出来，且界面上看不到
-/// 任何失败原因。本版修：帧时间戳改用主机时钟（原来用自增秒数，
-/// 和 timebase 对不上帧可能被系统丢弃）；启动失败自动重试几次；
-/// 失败原因显示在界面诊断行；开始时先喂「正在听…」占位帧。
+/// 2026-12-24 03:49 真机（2.0 build5）：共享、自动跳 TikTok、PiP 窗飘出
+/// 都正常，主 App 内中文字幕/原文/屏幕评论翻译全正常，唯独 PiP 窗内
+/// 全黑无字（源窗预览同样是黑的）。2.1 针对黑窗逐项修：
+/// 1. timebase 必须先赋给 displayLayer，再设时间和速率。旧版赋值前
+///    设好，赋值后可能被系统重置/暂停，timebase 停在原地，而帧 PTS
+///    用主机时钟不断变大，帧被判成“未来帧”永远不显示，只剩黑底。
+///    新版 PTS 直接取 timebase 当前时间，并给每帧加 DisplayImmediately
+///    附件，绕过按时间戳排期，喂进去立刻显示。
+/// 2. 像素缓冲改走 CVPixelBufferPool，带 IOSurface + Metal 兼容属性。
+///    PiP 窗由系统进程合成，没有 IOSurface 的缓冲跨进程传不过去，
+///    窗里就是黑的。背景改不透明（旧版 alpha 0.95）。
+/// 3. enqueue 前查 isReadyForMoreMediaData。旧版启动时连喂三帧、
+///    字幕更新又高频直喂，层没准备好时喂帧会把层打进 failed，
+///    之后喂什么都不显示。新版没准备好就合并待喂、稍后补喂，
+///    文字更新限频约 10 帧/秒并带尾帧补喂。
+/// 4. 每帧从池里取新缓冲，不再重复 enqueue 同一个缓存 buffer
+///    （同一 buffer 反复呈现可能被合成器当成同一帧不刷新）。
+/// 5. 心跳帧 0.5 秒一帧（旧版 1 秒），文本没变也喂新帧保活。
+/// 6. 窗改宽屏矮条 720x288（2.5:1），旧版 640x360 窗占半屏。
+/// 7. 诊断加帧计数/最后一帧时间/层状态/丢帧数，收在诊断小字区。
 @MainActor
 final class SubtitlePictureInPicture: NSObject, ObservableObject {
     @Published private(set) var isActive = false
     /// 字幕窗状态一句话：未启动/启动中/已飘出/启动失败+原因。
     @Published private(set) var stateText = "字幕窗未启动"
+    /// 帧诊断一句话：已喂帧数、最后一帧时间、显示层状态、丢帧数。
+    /// 只在心跳时刷新（0.5 秒一次），避免高频触发界面重绘。
+    @Published private(set) var frameDiagnosticText = "字幕窗帧：还没喂过"
+    /// 音频会话诊断：类别 + 激活是否成功，诊断行显示。
+    @Published private(set) var audioSessionText = "音频会话未激活"
 
     /// 字号三档和双语开关，记住上次选择。
     @Published var fontSize: SubtitleFontSize {
         didSet {
             UserDefaults.standard.set(fontSize.rawValue, forKey: "settings.subtitleFontSize")
-            cachedFrameKey = nil
             enqueueFrame()
         }
     }
     @Published var bilingual: Bool {
         didSet {
             UserDefaults.standard.set(bilingual, forKey: "settings.bilingual")
-            cachedFrameKey = nil
             enqueueFrame()
         }
     }
     /// 字幕窗角落显示的语言标签，如「自动→中文」「已锁定英文→中文」。
     var languageLabel: String = "自动→中文" {
         didSet {
-            cachedFrameKey = nil
-            enqueueFrame()
+            if languageLabel != oldValue { enqueueFrame() }
         }
     }
 
@@ -76,15 +94,24 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var possibleObservation: NSKeyValueObservation?
     /// 最近一次启动失败的错误原文（domain+code），诊断行显示。
     private var lastStartError = ""
-    /// 音频会话诊断：类别 + 激活是否成功，诊断行显示。
-    @Published private(set) var audioSessionText = "音频会话未激活"
     /// 帧时间戳必须单调递增，记上一个防系统判不可播放。
     private var lastFramePTS = CMTime.invalid
-    private var cachedFrameKey: String?
-    private var cachedPixelBuffer: CVPixelBuffer?
+    /// 显示层的时间基准，赋值给 layer 后再设时间/速率（见文件头说明）。
+    private var timebase: CMTimebase?
+    /// 像素缓冲池：IOSurface 背书，PiP 跨进程合成才拿得到画面。
+    private var pixelBufferPool: CVPixelBufferPool?
+    /// 帧计数与丢帧计数，诊断用。
+    private var enqueuedFrameCount = 0
+    private var droppedFrameCount = 0
+    private var lastFrameDate: Date?
+    /// 系统给 PiP 窗的实际渲染尺寸，诊断用。
+    private var renderSizeText = "未知"
+    /// 文字更新限频：距上次喂帧太近时合并，稍后补喂尾帧。
+    private var lastEnqueueDate = Date.distantPast
+    private var trailingEnqueueTask: Task<Void, Never>?
 
-    /// 字幕帧尺寸：宽屏小窗，16:9。
-    private let frameSize = CGSize(width: 640, height: 360)
+    /// 字幕帧尺寸：宽屏矮条 2.5:1，飘在 TikTok 上不占半屏。
+    private let frameSize = CGSize(width: 720, height: 288)
 
     override init() {
         let savedSize = UserDefaults.standard.string(forKey: "settings.subtitleFontSize")
@@ -92,21 +119,60 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         bilingual = UserDefaults.standard.object(forKey: "settings.bilingual") as? Bool ?? true
         super.init()
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1).cgColor
+        displayLayer.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1).cgColor
+        displayLayer.contentsScale = UIScreen.main.scale
         // 必须给 displayLayer 一个 timebase，画中画才认它在“播放”。
-        // 时间戳和 timebase 都以主机时钟为准，两边必须对齐，
-        // 否则帧会被当成过期/未来帧丢掉，窗就飘不出来。
-        var timebase: CMTimebase?
+        // 顺序不能错：先把 timebase 赋给 layer，再设时间和速率。
+        // 旧版赋值前设好，赋值后被系统重置，帧全成了未来帧（黑窗根因）。
+        var created: CMTimebase?
         CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
             sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &timebase
+            timebaseOut: &created
         )
-        if let timebase {
-            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            CMTimebaseSetRate(timebase, rate: 1.0)
-            displayLayer.controlTimebase = timebase
+        if let created {
+            timebase = created
+            displayLayer.controlTimebase = created
+            syncTimebase()
         }
+        makePixelBufferPool()
+    }
+
+    /// 把 timebase 时间对齐主机时钟并以 1 倍速走。
+    /// 启动、系统恢复播放、层失败重置后都要重新对齐，
+    /// 防止 timebase 被系统暂停后帧又变成未来帧。
+    private func syncTimebase() {
+        guard let timebase else { return }
+        CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+        CMTimebaseSetRate(timebase, rate: 1.0)
+        // 时间基准跳变后旧 PTS 作废，下一帧重新起算（仍保持单调由
+        // DisplayImmediately 兜底，不靠 PTS 排期）。
+        lastFramePTS = .invalid
+    }
+
+    private func makePixelBufferPool() {
+        let poolAttrs: [String: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey as String: 4,
+        ]
+        let bufferAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(frameSize.width),
+            kCVPixelBufferHeightKey as String: Int(frameSize.height),
+            // IOSurface 是关键：PiP 窗在系统进程里合成，
+            // 没有 IOSurface 的缓冲传不过去，窗内全黑。
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(
+            kCFAllocatorDefault,
+            poolAttrs as CFDictionary,
+            bufferAttrs as CFDictionary,
+            &pool
+        )
+        pixelBufferPool = pool
     }
 
     /// 把 displayLayer 挂到界面上（画中画要求源 layer 在视图层级里）。
@@ -116,17 +182,20 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             // makeUIView 时 view 尺寸常为零，零尺寸源层会让
             // isPictureInPicturePossible 一直为 false、启动直接失败。
             displayLayer.frame = view.bounds.isEmpty
-                ? CGRect(x: 0, y: 0, width: 160, height: 90)
+                ? CGRect(x: 0, y: 0, width: 180, height: 72)
                 : view.bounds
             view.layer.addSublayer(displayLayer)
         }
         prepareController()
-        enqueueFrame()
+        enqueueFrame(force: true)
     }
 
     func layout(in view: UIView) {
         guard !view.bounds.isEmpty else { return }
-        displayLayer.frame = view.bounds
+        // 源层必须和源视图同尺寸且完整可见，不能为零、不能被裁掉。
+        if displayLayer.frame != view.bounds {
+            displayLayer.frame = view.bounds
+        }
     }
 
     var isSupported: Bool {
@@ -143,7 +212,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         controller.delegate = self
         // 切到 TikTok 时自动进画中画，不用小谢再点。
         controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.requiresLinearPlayback = false
+        // 直播式字幕没有快进快退，线性播放隐藏多余控件。
+        controller.requiresLinearPlayback = true
         pipController = controller
         // possible 一变 true（源层可见、帧就绪、别的画中画让位），
         // 有待启动请求就立刻启动，不用干等重试定时器。
@@ -184,22 +254,22 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         if isActive {
             pendingStart = false
             stateText = "字幕窗已飘出"
+            enqueueFrame(force: true)
             return
         }
         attemptStart()
     }
 
-    /// 真正尝试启动一次：音频会话激活、喂几帧静态帧、查 possible
-    /// 和前台状态，都满足才 start；不满足隔 1 秒重试（最多约 20 次，
-    /// 覆盖关 TikTok 小窗、共享弹窗刚关 scene 还没活跃等情况）。
+    /// 真正尝试启动一次：音频会话激活、timebase 对齐、喂一帧、
+    /// 查 possible 和前台状态，都满足才 start；不满足隔 1 秒重试
+    /// （最多约 20 次，覆盖关 TikTok 小窗、共享弹窗刚关 scene
+    /// 还没活跃等情况）。旧版这里连喂三帧，容易把层打进 failed。
     private func attemptStart() {
         guard pendingStart, !isActive else { return }
         activateAudioSession()
         prepareController()
-        // 先喂几帧，系统确认源层在“播放”才肯启动。
-        enqueueFrame()
-        enqueueFrame()
-        enqueueFrame()
+        syncTimebase()
+        enqueueFrame(force: true)
 
         let foreground = UIApplication.shared.applicationState == .active
         let possible = pipController?.isPictureInPicturePossible ?? false
@@ -238,6 +308,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         pendingStart = false
         retryTask?.cancel()
         retryTask = nil
+        trailingEnqueueTask?.cancel()
+        trailingEnqueueTask = nil
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         pipController?.stopPictureInPicture()
@@ -260,7 +332,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         }
     }
 
-    /// 新字幕到了就立刻刷一帧。
+    /// 新字幕到了就立刻刷一帧（限频合并，尾帧不丢）。
     func update(original: String, translated: String) {
         currentOriginal = original
         currentTranslated = translated.isEmpty ? "正在听…" : translated
@@ -275,40 +347,87 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         enqueueFrame()
     }
 
-    /// 每秒补一帧，防止系统觉得“视频停了”把画中画收掉。
-    /// 文本没变时复用缓存帧，只换时间戳，不重复渲染省电。
+    /// 每 0.5 秒补一帧心跳帧，防止系统觉得“视频停了”把画中画收掉，
+    /// 也保证窗内始终有最新画面。文本没变也渲染新帧喂进去。
     private func startHeartbeat() {
         heartbeatTimer?.invalidate()
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.enqueueFrame() }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.enqueueFrame(force: true)
+                self.refreshFrameDiagnostic()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         heartbeatTimer = timer
     }
 
-    private func enqueueFrame() {
-        let key = ([
-            currentOriginal,
-            currentTranslated,
-            fontSize.rawValue,
-            bilingual ? "双语" : "纯中文",
-            languageLabel,
-        ] + currentScreenLines).joined(separator: "|")
-        let pixelBuffer: CVPixelBuffer
-        if key == cachedFrameKey, let cachedPixelBuffer {
-            pixelBuffer = cachedPixelBuffer
+    private func refreshFrameDiagnostic() {
+        let statusText: String
+        switch displayLayer.status {
+        case .unknown: statusText = "未知"
+        case .rendering: statusText = "正常显示中"
+        case .failed:
+            if let error = displayLayer.error {
+                let nsError = error as NSError
+                statusText = "失败（\(nsError.domain) \(nsError.code)）"
+            } else {
+                statusText = "失败"
+            }
+        @unknown default: statusText = "未知状态"
+        }
+        let lastText: String
+        if let lastFrameDate {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss"
+            lastText = formatter.string(from: lastFrameDate)
         } else {
-            guard let rendered = SubtitleRenderer.render(
-                original: bilingual ? currentOriginal : "",
-                translated: currentTranslated,
-                screenLines: currentScreenLines,
-                languageLabel: languageLabel,
-                fontSize: fontSize,
-                size: frameSize
-            ) else { return }
-            pixelBuffer = rendered
-            cachedFrameKey = key
-            cachedPixelBuffer = rendered
+            lastText = "无"
+        }
+        frameDiagnosticText = "字幕窗帧：已喂 \(enqueuedFrameCount) 帧 · 最后一帧 \(lastText) · 显示层\(statusText) · 丢帧 \(droppedFrameCount) · 窗渲染尺寸 \(renderSizeText)"
+    }
+
+    /// 喂一帧字幕画面。force=true 时无视限频（心跳、启动、设置变更）；
+    /// 普通文字更新限频约 10 帧/秒，太密的合并成尾帧补喂，不丢最新字。
+    private func enqueueFrame(force: Bool = false) {
+        let now = Date()
+        if !force, now.timeIntervalSince(lastEnqueueDate) < 0.1 {
+            scheduleTrailingEnqueue()
+            return
+        }
+        lastEnqueueDate = now
+
+        // 层进 failed 后喂什么都白喂：先记错误，再 flush 重置，
+        // timebase 重新对齐，然后继续喂这一帧。
+        if displayLayer.status == .failed {
+            if let error = displayLayer.error {
+                let nsError = error as NSError
+                lastStartError = "显示层失败 \(nsError.domain) \(nsError.code)"
+            }
+            displayLayer.flush()
+            displayLayer.flushAndRemoveImage()
+            syncTimebase()
+        }
+
+        // 层没准备好时硬喂会把层打进 failed（黑窗帮凶）。
+        // 没准备好就合并待喂，0.1 秒后补喂最新画面。
+        guard displayLayer.isReadyForMoreMediaData else {
+            droppedFrameCount += 1
+            scheduleTrailingEnqueue()
+            return
+        }
+
+        guard let pixelBuffer = SubtitleRenderer.render(
+            original: bilingual ? currentOriginal : "",
+            translated: currentTranslated,
+            screenLines: currentScreenLines,
+            languageLabel: languageLabel,
+            fontSize: fontSize,
+            size: frameSize,
+            pool: pixelBufferPool
+        ) else {
+            droppedFrameCount += 1
+            return
         }
 
         var formatDescription: CMVideoFormatDescription?
@@ -317,17 +436,23 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             imageBuffer: pixelBuffer,
             formatDescriptionOut: &formatDescription
         )
-        guard let formatDescription else { return }
+        guard let formatDescription else {
+            droppedFrameCount += 1
+            return
+        }
 
-        // 时间戳用主机时钟，和 timebase 同源对齐；且必须单调递增，
-        // 同一时刻连喂几帧时间戳相同会被系统判不可播放。
-        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        // PTS 取 timebase 当前时间（和 layer 同一基准），且单调递增。
+        // 旧版 PTS 用主机时钟、timebase 又可能被赋值重置，两边对不上，
+        // 帧被判未来帧不显示。再加 DisplayImmediately 附件双保险：
+        // 不按时间戳排期，喂进去立刻上屏。
+        var pts = timebase.map { CMTimebaseGetTime($0) }
+            ?? CMClockGetTime(CMClockGetHostTimeClock())
         if lastFramePTS.isValid, CMTimeCompare(pts, lastFramePTS) <= 0 {
             pts = CMTimeAdd(lastFramePTS, CMTime(value: 1, timescale: 30))
         }
         lastFramePTS = pts
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 1),
+            duration: CMTime(value: 1, timescale: 2),
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
@@ -339,18 +464,33 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             sampleTiming: &timing,
             sampleBufferOut: &sampleBuffer
         )
-        guard status == noErr, let sampleBuffer else { return }
-
-        if displayLayer.status == .failed {
-            // 层进 failed 后不重置喂什么都白喂，flush 并清掉旧帧。
-            displayLayer.flush()
-            displayLayer.flushAndRemoveImage()
-            if let error = displayLayer.error {
-                let nsError = error as NSError
-                lastStartError = "显示层失败 \(nsError.domain) \(nsError.code)"
-            }
+        guard status == noErr, let sampleBuffer else {
+            droppedFrameCount += 1
+            return
         }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: true
+        ) as? [NSMutableDictionary], let first = attachments.first {
+            first.setObject(
+                true as NSNumber,
+                forKey: kCMSampleAttachmentKey_DisplayImmediately as NSString
+            )
+        }
+
         displayLayer.enqueue(sampleBuffer)
+        enqueuedFrameCount += 1
+        lastFrameDate = Date()
+    }
+
+    /// 合并待喂：0.1 秒后喂最新画面（限频尾帧 / 层未就绪补喂共用）。
+    private func scheduleTrailingEnqueue() {
+        guard trailingEnqueueTask == nil else { return }
+        trailingEnqueueTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.trailingEnqueueTask = nil
+            self.enqueueFrame(force: true)
+        }
     }
 }
 
@@ -363,6 +503,10 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             self.pendingStart = false
             self.retryTask?.cancel()
             self.stateText = "字幕窗已飘出"
+            // 窗刚飘出立刻补一帧，窗里马上是最新字幕而不是占位黑。
+            self.syncTimebase()
+            self.enqueueFrame(force: true)
+            self.refreshFrameDiagnostic()
         }
     }
 
@@ -376,6 +520,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             if wasActive {
                 self.stateText = "字幕窗被关了（可能被 TikTok 小窗顶掉），点「飘出字幕窗」恢复"
             }
+            self.refreshFrameDiagnostic()
         }
     }
 
@@ -391,6 +536,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             // 不清 pendingStart：重试链继续（隔 1 秒），
             // 常见原因是 TikTok 小窗占位，关掉后重试就能成。
             self.stateText = "字幕窗启动失败（\(detail)），重试中…关掉 TikTok 小窗试试"
+            self.refreshFrameDiagnostic()
             if self.pendingStart {
                 self.scheduleStartRetry()
             }
@@ -402,7 +548,14 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         setPlaying playing: Bool
-    ) {}
+    ) {
+        // 系统恢复播放时 timebase 可能被暂停过，重新对齐并补帧。
+        guard playing else { return }
+        Task { @MainActor in
+            self.syncTimebase()
+            self.enqueueFrame(force: true)
+        }
+    }
 
     nonisolated func pictureInPictureControllerTimeRangeForPlayback(
         _ pictureInPictureController: AVPictureInPictureController
@@ -420,7 +573,13 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         didTransitionToRenderSize newRenderSize: CMVideoDimensions
-    ) {}
+    ) {
+        let text = "\(newRenderSize.width)x\(newRenderSize.height)"
+        Task { @MainActor in
+            self.renderSizeText = text
+            self.refreshFrameDiagnostic()
+        }
+    }
 
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
@@ -431,8 +590,9 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
     }
 }
 
-/// 把字幕画成一帧图片：深色底、左上语言标签、上区大号声音中文、
+/// 把字幕画成一帧图片：不透明深色底、左上语言标签、上区大号声音中文、
 /// 原文小字、下区「屏幕」评论/标题翻译小字（没有时不占地方）。
+/// 帧 720x288 宽屏矮条，排版按尺寸比例算，不写死旧 640x360 坐标。
 enum SubtitleRenderer {
     static func render(
         original: String,
@@ -440,22 +600,32 @@ enum SubtitleRenderer {
         screenLines: [String],
         languageLabel: String,
         fontSize: SubtitleFontSize,
-        size: CGSize
+        size: CGSize,
+        pool: CVPixelBufferPool?
     ) -> CVPixelBuffer? {
+        // 优先从池里取 IOSurface 缓冲；池不可用时直创同属性缓冲。
         var pixelBuffer: CVPixelBuffer?
-        let attrs: [String: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-        ]
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            Int(size.width),
-            Int(size.height),
-            kCVPixelFormatType_32BGRA,
-            attrs as CFDictionary,
-            &pixelBuffer
-        )
-        guard status == kCVReturnSuccess, let pixelBuffer else { return nil }
+        if let pool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+        }
+        if pixelBuffer == nil {
+            let attrs: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            ]
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                Int(size.width),
+                Int(size.height),
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pixelBuffer
+            )
+            guard status == kCVReturnSuccess else { return nil }
+        }
+        guard let pixelBuffer else { return nil }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
@@ -477,103 +647,68 @@ enum SubtitleRenderer {
         UIGraphicsPushContext(context)
         defer { UIGraphicsPopContext() }
 
-        // 背景：深灰层次渐变（不是纯黑），飘在 TikTok 上不刺眼；
-        // 顶部一条极细高光，像一块高级玻璃屏。
-        let bgColors = [
-            UIColor(red: 0.085, green: 0.10, blue: 0.14, alpha: 0.95).cgColor,
-            UIColor(red: 0.04, green: 0.05, blue: 0.075, alpha: 0.95).cgColor,
-        ] as CFArray
-        if let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: bgColors,
-            locations: [0, 1]
-        ) {
-            context.drawLinearGradient(
-                gradient,
-                start: .zero,
-                end: CGPoint(x: 0, y: size.height),
-                options: []
-            )
-        } else {
-            UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 0.95).setFill()
-            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
-        }
-        UIColor(white: 1, alpha: 0.14).setFill()
-        UIBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: 1.5)).fill()
+        // 背景：不透明深灰（旧版 alpha 0.95，预乘后可能被合成成黑），
+        // 克制纯色加顶部一条极细高光，像一块高级玻璃屏，不发光。
+        UIColor(red: 0.055, green: 0.055, blue: 0.065, alpha: 1).setFill()
+        UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+        UIColor(white: 1, alpha: 0.10).setFill()
+        UIBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: 1)).fill()
 
-        let padding: CGFloat = 32
+        let padding: CGFloat = 28
         let textWidth = size.width - padding * 2
 
-        // 左上语言标签胶囊，如「英文→中文」。
+        // 左上语言标签：小字灰色，不做胶囊描边，克制。
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
-            .foregroundColor: UIColor(white: 0.82, alpha: 1),
+            .font: UIFont.systemFont(ofSize: 19, weight: .medium),
+            .foregroundColor: UIColor(white: 0.55, alpha: 1),
         ]
-        let labelSize = (languageLabel as NSString).size(withAttributes: labelAttrs)
-        let pillRect = CGRect(
-            x: padding, y: 18,
-            width: labelSize.width + 28, height: labelSize.height + 12
-        )
-        UIColor(white: 1, alpha: 0.09).setFill()
-        UIBezierPath(
-            roundedRect: pillRect,
-            cornerRadius: pillRect.height / 2
-        ).fill()
-        UIColor(white: 1, alpha: 0.14).setStroke()
-        let pillStroke = UIBezierPath(
-            roundedRect: pillRect.insetBy(dx: 0.75, dy: 0.75),
-            cornerRadius: pillRect.height / 2
-        )
-        pillStroke.lineWidth = 1.5
-        pillStroke.stroke()
         (languageLabel as NSString).draw(
-            at: CGPoint(x: padding + 14, y: 24),
+            at: CGPoint(x: padding, y: 14),
             withAttributes: labelAttrs
         )
 
         let hasScreen = !screenLines.isEmpty
-        // 有屏幕文字时上区压缩，给下区留约 100 高；没有时和原来一样。
-        let translatedHeight: CGFloat = hasScreen ? 108 : 190
+        // 布局（总高 288）：标签 14~40，中文 44 起；
+        // 有屏幕区时中文最多 2 行、原文 1 行、屏幕区占底部约 78；
+        // 没有时中文最多 3 行、原文 2 行，铺满矮条。
+        let translatedY: CGFloat = 44
+        let translatedHeight: CGFloat = hasScreen ? 104 : 150
 
-        // 中文译文：大字，最多 3 行（有屏幕区时最多 2 行）。
+        // 中文译文：大字居中。
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
-        translatedStyle.lineSpacing = 6
+        translatedStyle.lineSpacing = 5
         translatedStyle.lineBreakMode = .byTruncatingTail
         let translatedAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: fontSize.translatedPointSize, weight: .semibold),
             .foregroundColor: UIColor.white,
             .paragraphStyle: translatedStyle,
         ]
-        let translatedRect = CGRect(
-            x: padding, y: 60, width: textWidth, height: translatedHeight
-        )
         (translated as NSString).draw(
-            with: translatedRect,
+            with: CGRect(x: padding, y: translatedY, width: textWidth, height: translatedHeight),
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
             attributes: translatedAttrs,
             context: nil
         )
 
-        // 原文：小字灰色（双语开关关掉时 original 传空）。
+        // 原文：小字灰色居中（双语开关关掉时 original 传空）。
         if !original.isEmpty {
             let originalStyle = NSMutableParagraphStyle()
             originalStyle.alignment = .center
-            originalStyle.lineSpacing = 4
+            originalStyle.lineSpacing = 3
             originalStyle.lineBreakMode = .byTruncatingTail
             let originalAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: hasScreen ? 23 : 26),
-                .foregroundColor: UIColor(white: 0.60, alpha: 1),
+                .font: UIFont.systemFont(ofSize: hasScreen ? 21 : 23),
+                .foregroundColor: UIColor(white: 0.52, alpha: 1),
                 .paragraphStyle: originalStyle,
             ]
-            let originalRect = CGRect(
-                x: padding,
-                y: hasScreen ? 176 : 262,
-                width: textWidth,
-                height: hasScreen ? 56 : 76
-            )
             (original as NSString).draw(
-                with: originalRect,
+                with: CGRect(
+                    x: padding,
+                    y: translatedY + translatedHeight + 2,
+                    width: textWidth,
+                    height: hasScreen ? 28 : 58
+                ),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                 attributes: originalAttrs,
                 context: nil
@@ -581,39 +716,39 @@ enum SubtitleRenderer {
         }
 
         // 下区：屏幕文字翻译（评论/标题），小字左对齐，带「屏幕」标记，
-        // 和声音字幕分开不混。最新在最上面，最多 3 条。
+        // 和声音字幕分开不混。最新在最上面，最多 2 条（矮条放不下 3 条
+        // 大字，宁可少一条也要看得清；主 App 预览仍显示 3 条）。
         if hasScreen {
-            let dividerY: CGFloat = 240
-            UIColor(white: 1, alpha: 0.13).setFill()
+            let dividerY = size.height - 82
+            UIColor(white: 1, alpha: 0.10).setFill()
             UIBezierPath(
                 rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1)
             ).fill()
             let tagAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
-                .foregroundColor: UIColor(red: 0.45, green: 0.72, blue: 0.98, alpha: 1),
+                .font: UIFont.systemFont(ofSize: 19, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.55, alpha: 1),
             ]
             ("屏幕" as NSString).draw(
-                at: CGPoint(x: padding, y: dividerY + 8),
+                at: CGPoint(x: padding, y: dividerY + 10),
                 withAttributes: tagAttrs
             )
             let screenStyle = NSMutableParagraphStyle()
             screenStyle.alignment = .left
-            screenStyle.lineSpacing = 5
+            screenStyle.lineSpacing = 4
             screenStyle.lineBreakMode = .byTruncatingTail
             let screenAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 24),
-                .foregroundColor: UIColor(white: 0.90, alpha: 1),
+                .font: UIFont.systemFont(ofSize: 23),
+                .foregroundColor: UIColor(white: 0.88, alpha: 1),
                 .paragraphStyle: screenStyle,
             ]
-            let screenText = screenLines.prefix(3).joined(separator: "\n")
-            let screenRect = CGRect(
-                x: padding + 58,
-                y: dividerY + 6,
-                width: textWidth - 58,
-                height: size.height - dividerY - 14
-            )
+            let screenText = screenLines.prefix(2).joined(separator: "\n")
             (screenText as NSString).draw(
-                with: screenRect,
+                with: CGRect(
+                    x: padding + 56,
+                    y: dividerY + 8,
+                    width: textWidth - 56,
+                    height: size.height - dividerY - 16
+                ),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                 attributes: screenAttrs,
                 context: nil
