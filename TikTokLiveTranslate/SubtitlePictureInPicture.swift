@@ -84,7 +84,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var heartbeatTimer: Timer?
     private var currentOriginal = ""
     private var currentTranslated = "正在听…"
-    /// 屏幕文字翻译（评论/标题），最新在前最多 3 条，显示在下区小字。
+    /// 屏幕评论翻译，最新在前最多 2 条，只显示在下区「屏幕评论」小字区。
     private var currentScreenLines: [String] = []
     private var startRetryCount = 0
     /// 是否有一次启动请求还没成功（失败后靠它继续重试，
@@ -341,7 +341,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     /// 屏幕文字翻译更新（评论/标题），显示在字幕窗下区小字。
     func updateScreen(lines: [String]) {
-        let trimmed = Array(lines.prefix(3))
+        let trimmed = Array(lines.prefix(2))
         guard trimmed != currentScreenLines else { return }
         currentScreenLines = trimmed
         enqueueFrame()
@@ -590,8 +590,9 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
     }
 }
 
-/// 把字幕画成一帧图片：不透明深色底、左上语言标签、上区大号声音中文、
-/// 原文小字、下区「屏幕」评论/标题翻译小字（没有时不占地方）。
+/// 把字幕画成一帧图片：不透明深色底，上区标「主播说的话」大号中文
+/// + 原文小字，细线分隔，下区标「屏幕评论」小字淡字最多 2 条，
+/// 两区彻底分开不混排（没有评论时下区不占地方）。
 /// 帧 720x288 宽屏矮条，排版按尺寸比例算，不写死旧 640x360 坐标。
 enum SubtitleRenderer {
     static func render(
@@ -657,24 +658,63 @@ enum SubtitleRenderer {
         let padding: CGFloat = 28
         let textWidth = size.width - padding * 2
 
-        // 左上语言标签：小字灰色，不做胶囊描边，克制。
+        // 上区标签「主播说的话」左对齐，语言标签靠右，都是小字灰色。
+        // 一眼分清：大字是主播说的话，下区小字才是屏幕评论。
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 19, weight: .medium),
+            .font: UIFont.systemFont(ofSize: 19, weight: .semibold),
             .foregroundColor: UIColor(white: 0.55, alpha: 1),
         ]
-        (languageLabel as NSString).draw(
+        ("主播说的话" as NSString).draw(
             at: CGPoint(x: padding, y: 14),
             withAttributes: labelAttrs
         )
+        let langStyle = NSMutableParagraphStyle()
+        langStyle.alignment = .right
+        let langAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 19, weight: .medium),
+            .foregroundColor: UIColor(white: 0.40, alpha: 1),
+            .paragraphStyle: langStyle,
+        ]
+        (languageLabel as NSString).draw(
+            with: CGRect(x: padding, y: 14, width: textWidth, height: 26),
+            options: [.usesLineFragmentOrigin],
+            attributes: langAttrs,
+            context: nil
+        )
 
         let hasScreen = !screenLines.isEmpty
-        // 布局（总高 288）：标签 14~40，中文 44 起；
-        // 有屏幕区时中文最多 2 行、原文 1 行、屏幕区占底部约 78；
-        // 没有时中文最多 3 行、原文 2 行，铺满矮条。
-        let translatedY: CGFloat = 44
-        let translatedHeight: CGFloat = hasScreen ? 104 : 150
+        // 布局（总高 288）：标签 14~40；原文（英文等）在上、中文大字在下
+        // （小谢定版顺序）；有评论区时原文 1 行、中文最多 2 行、
+        // 评论区占底部约 92；没有时原文 2 行、中文最多 3 行。
+        let originalHeight: CGFloat = original.isEmpty ? 0 : (hasScreen ? 28 : 58)
+        let translatedY: CGFloat = 44 + originalHeight + (original.isEmpty ? 0 : 4)
+        let translatedHeight: CGFloat = hasScreen ? 92 : 150
 
-        // 中文译文：大字居中。
+        // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空）。
+        if !original.isEmpty {
+            let originalStyle = NSMutableParagraphStyle()
+            originalStyle.alignment = .center
+            originalStyle.lineSpacing = 3
+            originalStyle.lineBreakMode = .byTruncatingTail
+            let originalAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: hasScreen ? 21 : 23),
+                .foregroundColor: UIColor(white: 0.52, alpha: 1),
+                .paragraphStyle: originalStyle,
+            ]
+            (original as NSString).draw(
+                with: CGRect(
+                    x: padding,
+                    y: 44,
+                    width: textWidth,
+                    height: originalHeight
+                ),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: originalAttrs,
+                context: nil
+            )
+        }
+
+        // 中文译文：大字居中，在原文下面。
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
         translatedStyle.lineSpacing = 5
@@ -691,63 +731,38 @@ enum SubtitleRenderer {
             context: nil
         )
 
-        // 原文：小字灰色居中（双语开关关掉时 original 传空）。
-        if !original.isEmpty {
-            let originalStyle = NSMutableParagraphStyle()
-            originalStyle.alignment = .center
-            originalStyle.lineSpacing = 3
-            originalStyle.lineBreakMode = .byTruncatingTail
-            let originalAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: hasScreen ? 21 : 23),
-                .foregroundColor: UIColor(white: 0.52, alpha: 1),
-                .paragraphStyle: originalStyle,
-            ]
-            (original as NSString).draw(
-                with: CGRect(
-                    x: padding,
-                    y: translatedY + translatedHeight + 2,
-                    width: textWidth,
-                    height: hasScreen ? 28 : 58
-                ),
-                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                attributes: originalAttrs,
-                context: nil
-            )
-        }
-
-        // 下区：屏幕文字翻译（评论/标题），小字左对齐，带「屏幕」标记，
-        // 和声音字幕分开不混。最新在最上面，最多 2 条（矮条放不下 3 条
-        // 大字，宁可少一条也要看得清；主 App 预览仍显示 3 条）。
+        // 下区「屏幕评论」：细线分隔 + 标签一行 + 评论小字淡字最多 2 条，
+        // 字号明显小于上区说话大字，绝不和说话混排。
         if hasScreen {
-            let dividerY = size.height - 82
+            let dividerY = size.height - 92
             UIColor(white: 1, alpha: 0.10).setFill()
             UIBezierPath(
                 rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1)
             ).fill()
             let tagAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 19, weight: .semibold),
-                .foregroundColor: UIColor(white: 0.55, alpha: 1),
+                .font: UIFont.systemFont(ofSize: 18, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.45, alpha: 1),
             ]
-            ("屏幕" as NSString).draw(
-                at: CGPoint(x: padding, y: dividerY + 10),
+            ("屏幕评论" as NSString).draw(
+                at: CGPoint(x: padding, y: dividerY + 8),
                 withAttributes: tagAttrs
             )
             let screenStyle = NSMutableParagraphStyle()
             screenStyle.alignment = .left
-            screenStyle.lineSpacing = 4
+            screenStyle.lineSpacing = 3
             screenStyle.lineBreakMode = .byTruncatingTail
             let screenAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 23),
-                .foregroundColor: UIColor(white: 0.88, alpha: 1),
+                .font: UIFont.systemFont(ofSize: 22),
+                .foregroundColor: UIColor(white: 0.62, alpha: 1),
                 .paragraphStyle: screenStyle,
             ]
             let screenText = screenLines.prefix(2).joined(separator: "\n")
             (screenText as NSString).draw(
                 with: CGRect(
-                    x: padding + 56,
-                    y: dividerY + 8,
-                    width: textWidth - 56,
-                    height: size.height - dividerY - 16
+                    x: padding,
+                    y: dividerY + 34,
+                    width: textWidth,
+                    height: size.height - dividerY - 40
                 ),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                 attributes: screenAttrs,

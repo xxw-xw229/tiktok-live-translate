@@ -3,13 +3,12 @@ import SwiftUI
 import Translation
 import UIKit
 
-/// 主界面（2.1 高级版视觉）：近黑底、白主按钮、细线分隔、大留白，
-/// 单一克制青绿主色只点在小处；第一屏只看三步，
-/// 诊断/检查/手动语言都收在第二层。深灰层次底、一个克制的蓝青主色、
-/// 大圆角细描边卡片、字号层级拉开，不用霓虹发光。
-/// ① 自动识别语言（默认，不用选）→ ② 点大按钮开始共享
-/// （弹窗选「直播翻译」）→ ③ 自动跳到 TikTok，字幕小窗飘在画面上，
-/// 声音字幕 + 屏幕评论/标题翻译全自动。
+/// 主界面（2.2 极简高级版）：近黑底、白主按钮、细线分隔、大留白，
+/// 单一克制青绿只点状态/勾选。第一屏只有标题、状态一行、一个主按钮、
+/// 两区字幕预览（上「主播说的话」大字、下「屏幕评论」小字，彻底分开）；
+/// 字号/双语/自动打开/屏幕文字/手动语言/检查/诊断全收进「设置」第二层，
+/// 主屏不堆设置行、不放大段说明。点主按钮开始共享（弹窗选「直播翻译」）
+/// 后自动跳 TikTok，字幕窗飘在画面上，语言自动识别不用选。
 ///
 /// 说明：iOS 不允许把字幕注入 TikTok 内部，能做到最接近自动的是：
 /// 共享一确认连接，字幕窗自动飘出，并自动打开 TikTok。
@@ -26,7 +25,8 @@ struct ContentView: View {
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var broadcastWasRunning = false
     @State private var autoOpenedThisBroadcast = false
-    @State private var showSelfCheck = false
+    /// 设置第二层（sheet）：所有开关/手动语言/检查/诊断都在里面。
+    @State private var showSettings = false
     @State private var copiedHint = ""
     /// 点开始共享后自动打开 TikTok，默认开。
     @AppStorage("settings.autoOpenTikTok") private var autoOpenTikTok = true
@@ -51,25 +51,17 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 28) {
+                    // 第一屏极简：标题、状态一行、主按钮、两区预览、一行小按键。
+                    // 设置/检查/诊断/历史全在「设置」第二层，主屏不堆东西。
+                    VStack(spacing: 30) {
                         header
                         statusCard
                         if engine.speechPermissionDenied {
                             permissionBanner
                         }
-                        step1Language
-                        step2Share
-                        step3TikTok
+                        mainShareButton
                         subtitlePreview
-                        bottomButtons
-                        settingsRow
-                        if showSelfCheck {
-                            selfCheckCard
-                        }
-                        if !engine.history.isEmpty {
-                            historyCard
-                        }
-                        diagnostics
+                        actionRow
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
@@ -94,6 +86,9 @@ struct ContentView: View {
             .navigationTitle("直播翻译")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showSettings) {
+                settingsSheet
+            }
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
@@ -139,9 +134,11 @@ struct ContentView: View {
         }
         .onChange(of: engine.translatedText) { _, _ in
             pip.update(original: engine.originalText, translated: engine.translatedText)
+            syncSpeechEcho()
         }
         .onChange(of: engine.originalText) { _, _ in
             pip.update(original: engine.originalText, translated: engine.translatedText)
+            syncSpeechEcho()
         }
         .onChange(of: engine.isBroadcastRunning) { _, running in
             if running {
@@ -161,16 +158,43 @@ struct ContentView: View {
     // MARK: - 顶部标题
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("直播翻译")
-                .font(.system(size: 36, weight: .semibold))
-                .foregroundStyle(.white)
-            Text("自动识别语言 · 实时中文字幕 · 屏幕评论翻译")
-                .font(.system(size: 13))
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("直播翻译")
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text("自动识别语言 · 实时中文字幕")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Spacer()
+            Button {
+                showSettings = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("设置")
+                        .font(.system(size: 14, weight: .medium))
+                }
                 .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.06))
+                .clipShape(Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 12)
+    }
+
+    /// 把主播当前说话同步给屏幕文字引擎，OCR 读回自己字幕时过滤掉。
+    private func syncSpeechEcho() {
+        screenEngine.speechEchoTexts = [engine.translatedText, engine.originalText]
+            .filter { !$0.isEmpty }
     }
 
     // MARK: - 顶部状态：四态大字
@@ -203,25 +227,16 @@ struct ContentView: View {
     }
 
     private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                Text(statusTitle)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                Spacer()
-            }
-            Text(engine.statusText)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.textSecondary)
-                .lineSpacing(3)
-                .padding(.leading, 17)
-            Rectangle()
-                .fill(Color.white.opacity(0.08))
-                .frame(height: 1)
-                .padding(.top, 10)
+        // 状态只占一行：小圆点 + 一句话，不再堆第二行说明。
+        HStack(spacing: 9) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+            Text(statusTitle)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -254,21 +269,7 @@ struct ContentView: View {
         .cardStyle(borderColor: Theme.danger.opacity(0.35))
     }
 
-    // MARK: - 步骤标题（小圆圈编号 + 标题）
-
-    private func stepHeader(number: String, title: String) -> some View {
-        HStack(spacing: 8) {
-            Text(number)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.textTertiary)
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-            Spacer()
-        }
-    }
-
-    // MARK: - 第 1 步：自动识别语言（默认，最大最亮；手动只是兜底）
+    // MARK: - 设置第二层：自动识别语言（默认开；手动只是兜底）
 
     private var orderedLanguages: [SourceLanguage] {
         let recent = recentLanguageIDs.compactMap { id in
@@ -280,7 +281,7 @@ struct ContentView: View {
 
     private var step1Language: some View {
         VStack(alignment: .leading, spacing: 14) {
-            stepHeader(number: "1", title: "自动识别语言（默认）")
+            sectionHeading("语言")
             Button {
                 autoLanguage = true
                 showManualLanguages = false
@@ -401,73 +402,34 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 第 2 步：开始共享（全屏最大最亮的主按钮）
+    // MARK: - 主按钮：开始共享（第一屏唯一大按钮）
 
-    private var step2Share: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(Color.white)
-                VStack(spacing: 5) {
-                    Text(engine.isBroadcastRunning ? "共享已开始 ✓" : "点这里开始共享")
-                        .font(.system(size: 21, weight: .semibold))
-                        .foregroundStyle(.black)
-                    Text("点完弹窗选「直播翻译」，再点「开始录制」")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.black.opacity(0.55))
-                    Text(autoOpenTikTok
-                         ? "开始后会自动跳到 TikTok，字幕窗飘在上面"
-                         : "开始后自己切到 TikTok，字幕窗飘在上面")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.black.opacity(0.4))
-                }
-                .padding(.vertical, 20)
-                // 系统共享按钮覆盖在整个大按钮上，点哪里都算点它。
-                // 原来只有一个看不见的小图标，用户找不到（2026-12-24 真机）。
-                BroadcastPickerView(
-                    preferredExtension: SharedConfig.broadcastExtensionBundleID
-                )
-                .opacity(0.06)
-            }
-            .frame(height: 104)
-            Text("这是苹果规定的确认动作，每次开始都要点一次，绕不过去。红色提示是系统在共享，正常现象。")
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textTertiary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.horizontal, 8)
-        }
-    }
-
-    // MARK: - 第 3 步：去 TikTok
-
-    private var step3TikTok: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            stepHeader(number: "3", title: "去 TikTok 看直播/视频")
-            HStack(spacing: 14) {
-                Text(autoOpenTikTok
-                     ? "共享开始后自动跳过去，字幕小窗飘在画面上：声音字幕在上，评论翻译在下，能拖动"
-                     : "切到 TikTok 进直播间或看视频，字幕小窗飘在画面上，能拖动")
+    private var mainShareButton: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(Color.white)
+            VStack(spacing: 5) {
+                Text(engine.isBroadcastRunning ? "共享已开始 ✓" : "点这里开始共享")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.black)
+                Text(engine.isBroadcastRunning
+                     ? "字幕窗飘在 TikTok 上，评论在下区"
+                     : "弹窗选「直播翻译」，再点「开始录制」")
                     .font(.system(size: 13))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineSpacing(4)
-                Spacer()
-                Button {
-                    pip.start()
-                    openTikTok()
-                } label: {
-                    Text("打开 TikTok")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .background(Color.white.opacity(0.09))
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
+                    .foregroundStyle(.black.opacity(0.55))
             }
+            .padding(.vertical, 20)
+            // 系统共享按钮覆盖在整个大按钮上，点哪里都算点它。
+            // 原来只有一个看不见的小图标，用户找不到（2026-12-24 真机）。
+            BroadcastPickerView(
+                preferredExtension: SharedConfig.broadcastExtensionBundleID
+            )
+            .opacity(0.06)
         }
+        .frame(height: 96)
     }
+
+    // MARK: - 打开 TikTok
 
     private func openTikTokAfterDelay() {
         // 必须在前台先把字幕窗启动占位再跳 TikTok：切后台后手动
@@ -501,131 +463,173 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 中文字幕框（玻璃屏，不留空白）
+    // MARK: - 字幕预览：上区主播说的话 / 下区屏幕评论，彻底分开
 
     private var subtitlePreview: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("中文字幕")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-            ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(Color.white.opacity(0.03))
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                VStack(spacing: 10) {
-                    Text(engine.translatedText)
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(6)
-                    if pip.bilingual, !engine.originalText.isEmpty {
-                        Text(engine.originalText)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white.opacity(0.55))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(4)
-                    }
-                    if !screenEngine.lines.isEmpty {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.12))
-                            .frame(height: 1)
-                            .padding(.vertical, 2)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("屏幕 · 评论/标题")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.textTertiary)
-                            ForEach(Array(screenEngine.lines.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.white.opacity(0.88))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(22)
-            }
-            .frame(minHeight: 180)
-            Text(screenEngine.statusText)
-                .font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 0) {
+            // 上区：主播说的话，原文（英文等）在上、中文大字在下（小谢定版顺序）。
+            Text("主播说的话")
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
-        }
-    }
-
-    // MARK: - 底部按键：每个都有中文标注
-
-    private func secondaryButtonLabel(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(Color.white.opacity(0.06))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.white.opacity(0.09), lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private var bottomButtons: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                Button {
-                    pip.start()
-                } label: {
-                    secondaryButtonLabel("飘出字幕窗")
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        showSelfCheck.toggle()
-                    }
-                } label: {
-                    secondaryButtonLabel("检查一下")
-                }
-                .buttonStyle(.plain)
+            if pip.bilingual, !engine.originalText.isEmpty {
+                Text(engine.originalText)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 10)
             }
+            Text(engine.translatedText.isEmpty ? "正在听…" : engine.translatedText)
+                .font(.system(size: 27, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineSpacing(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+
+            // 细分隔线：说话和评论一眼分清，绝不混排。
+            Rectangle()
+                .fill(Color.white.opacity(0.10))
+                .frame(height: 1)
+                .padding(.vertical, 20)
+
+            // 下区：屏幕评论，字明显更小更淡，最多 2 条；
+            // 没有评论时只一行淡字，不占大块空白。
+            Text("屏幕评论")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
+            if screenEngine.lines.isEmpty {
+                Text(screenTextEnabled ? "暂无评论翻译" : "屏幕评论翻译已关闭（设置里可打开）")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.textTertiary)
+                    .padding(.top, 8)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(screenEngine.lines.prefix(2).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 15))
+                            .foregroundStyle(Color.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.top, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(22)
+        .background(Color.white.opacity(0.03))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    // MARK: - 一行小按键：打开 TikTok / 飘出字幕窗 / 停止
+
+    private func smallButtonLabel(_ title: String, danger: Bool = false) -> some View {
+        Text(title)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(danger ? Theme.danger : .white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(danger ? Theme.danger.opacity(0.10) : Color.white.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(
+                        danger ? Theme.danger.opacity(0.25) : Color.white.opacity(0.09),
+                        lineWidth: 1
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                pip.start()
+                openTikTok()
+            } label: {
+                smallButtonLabel("打开 TikTok")
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                pip.start()
+            } label: {
+                smallButtonLabel("飘出字幕窗")
+            }
+            .buttonStyle(.plain)
+
             if engine.isRunning {
                 Button(role: .destructive) {
                     stopAll()
                 } label: {
-                    Text("停止翻译")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Theme.danger)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Theme.danger.opacity(0.1))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Theme.danger.opacity(0.25), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    smallButtonLabel("停止翻译", danger: true)
                 }
                 .buttonStyle(.plain)
-                Text("停止后还要在状态栏/灵动岛点一下，停掉屏幕共享")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textTertiary)
             } else {
                 Button {
                     engine.start()
                     screenEngine.start()
                     pip.update(original: "", translated: "正在听…")
                 } label: {
-                    Text("重新开始翻译")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.black)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    smallButtonLabel("重新开始")
                 }
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    // MARK: - 设置第二层（sheet）：开关/手动语言/检查/历史/诊断全在这里
+
+    private func sectionHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Theme.textTertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var settingsSheet: some View {
+        NavigationStack {
+            ZStack {
+                LinearGradient(
+                    colors: [Theme.backgroundTop, Theme.backgroundBottom],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 28) {
+                        step1Language
+                        VStack(alignment: .leading, spacing: 14) {
+                            sectionHeading("字幕与屏幕")
+                            settingsRow
+                        }
+                        selfCheckCard
+                        if !engine.history.isEmpty {
+                            historyCard
+                        }
+                        diagnostics
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 40)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showSettings = false }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(Theme.accent)
     }
 
     private func stopAll() {
@@ -671,7 +675,7 @@ struct ContentView: View {
             }
             rowDivider
             Toggle(isOn: $pip.bilingual) {
-                settingLabel("双语字幕", "中文下面带一行原文；关掉只显示中文")
+                settingLabel("双语字幕", "原文在上、中文在下；关掉只显示中文")
             }
             rowDivider
             Toggle(isOn: $autoOpenTikTok) {
@@ -681,7 +685,7 @@ struct ContentView: View {
             Toggle(isOn: $screenTextEnabled) {
                 settingLabel(
                     "屏幕文字翻译（默认开）",
-                    "自动读评论、标题、画面上的字翻成中文，显示在字幕窗下区。画面只在这台手机里识别，不存、不上传。"
+                    "自动读评论、标题翻成中文，显示在「屏幕评论」区，和主播说的话分开。画面只在这台手机里识别，不存、不上传。"
                 )
             }
         }
@@ -741,7 +745,7 @@ struct ContentView: View {
                 ok: autoLanguage,
                 hint: autoLanguage
                     ? engine.detectedLanguageText
-                    : "现在是手动模式，点第 1 步大按钮恢复自动"
+                    : "现在是手动模式，点上面自动识别按钮恢复自动"
             ),
             CheckItem(
                 title: "屏幕文字翻译（评论/标题）",
@@ -749,7 +753,7 @@ struct ContentView: View {
                     && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty),
                 hint: screenTextEnabled
                     ? screenEngine.statusText
-                    : "已关闭，在上面设置里打开（默认开）"
+                    : "已关闭，在上面开关里打开（默认开）"
             ),
         ]
     }

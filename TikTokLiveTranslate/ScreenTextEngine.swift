@@ -14,7 +14,8 @@ import Vision
 /// TikTok/YouTube 的评论标题不受影响。
 @MainActor
 final class ScreenTextEngine: ObservableObject {
-    /// 最新几条屏幕文字中文翻译（新的在前，最多 3 条），字幕窗下区显示。
+    /// 最新几条屏幕文字中文翻译（新的在前，最多 2 条），
+    /// 只显示在「屏幕评论」区，和主播说的话彻底分开。
     @Published private(set) var lines: [String] = []
     /// 状态一句话：未开启/等共享画面/已识别 x 行/黑屏读不到/发热降帧。
     @Published private(set) var statusText: String = "屏幕文字：等共享画面"
@@ -35,6 +36,12 @@ final class ScreenTextEngine: ObservableObject {
     private var translationCache: [String: String] = [:]
     /// 连续有帧但读不到字的次数，判断黑屏/无字用。
     private var emptyFrameStreak = 0
+    /// 主播当前说话的中文译文 + 原文（ContentView 同步进来）。
+    /// 屏幕 OCR 会把自己的字幕窗/预览读回去，凡是和说话相同或
+    /// 高度重合的行一律过滤，不让评论区混进主播的话。
+    var speechEchoTexts: [String] = [] {
+        didSet { pruneEchoLines() }
+    }
 
     func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
@@ -173,7 +180,95 @@ final class ScreenTextEngine: ObservableObject {
         guard letters >= 2 else { return false }
         // 大半是中文说明本来就是中文，不用翻。
         if chinese * 2 > letters { return false }
+        // 礼物计数噪声：「27 fireworks」「x27 rose」这类数字打头
+        // 带礼物词的不是评论，不要。
+        if isGiftCountNoise(text) { return false }
         return true
+    }
+
+    /// 礼物计数噪声判定（原文阶段）：以数字（可带 x/×）开头，
+    /// 且含礼物词（英/中），或数字占大半。真评论一般不这样开头。
+    private nonisolated static func isGiftCountNoise(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard let first = trimmed.first,
+              first.isNumber || first == "x" || first == "X" || first == "×"
+        else { return false }
+        // x/× 开头后面必须紧跟数字才算计数（如 x27），普通英文词不误伤。
+        if !first.isNumber {
+            let second = trimmed.dropFirst().first
+            guard second?.isNumber == true else { return false }
+        }
+        let lower = trimmed.lowercased()
+        let giftWords = [
+            "firework", "gift", "rose", "heart", "coin", "diamond",
+            "star", "flame", "fire", "like", "follow",
+            "烟花", "玫瑰", "爱心", "礼物", "金币", "钻石",
+            "星星", "火焰", "点赞", "关注",
+        ]
+        if giftWords.contains(where: { lower.contains($0) }) { return true }
+        // 数字占一半以上（如「27 27 27」刷屏计数）也不要。
+        let digits = trimmed.filter(\.isNumber).count
+        return digits * 2 >= trimmed.count
+    }
+
+    /// 礼物计数噪声判定（译文阶段）：「27个烟花」「27 火的改变」
+    /// 这类数字打头 + 量词/礼物词的中文，翻译后也要拦一道。
+    private nonisolated static func isTranslatedGiftNoise(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.first?.isNumber == true else { return false }
+        let giftWords = [
+            "烟花", "玫瑰", "爱心", "礼物", "金币", "钻石", "星星",
+            "火焰", "火的", "点赞", "关注",
+        ]
+        // 礼物词出现在前 6 个字内才拦；「27岁了」这类真评论放行。
+        let head = String(trimmed.prefix(6))
+        if giftWords.contains(where: { head.contains($0) }) { return true }
+        // 只有量词（个/朵/颗/枚/束）时还要求整行很短，
+        // 「27个烟花」拦、「3个问题想问主播」这类真评论放行。
+        let measureWords = ["个", "朵", "颗", "枚", "束"]
+        return trimmed.count <= 7
+            && measureWords.contains(where: { head.contains($0) })
+    }
+
+    /// 回声判定：候选行与主播说话（译文或原文）相同或高度重合。
+    /// 归一化后一方包含另一方（短边至少 2 字、且占长边一半以上），
+    /// 或字符二元组重合率 ≥ 0.6，都算把自己的字幕读回去了。
+    private nonisolated static func isEcho(_ candidate: String, of speechTexts: [String]) -> Bool {
+        let cand = fingerprint(of: candidate)
+        guard cand.count >= 2 else { return false }
+        for speech in speechTexts {
+            let ref = fingerprint(of: speech)
+            guard ref.count >= 2 else { continue }
+            if cand == ref { return true }
+            let (short, long) = cand.count <= ref.count ? (cand, ref) : (ref, cand)
+            if long.contains(short), short.count * 2 >= long.count {
+                return true
+            }
+            if bigramOverlap(cand, ref) >= 0.6 { return true }
+        }
+        return false
+    }
+
+    /// 字符二元组 Jaccard 重合率，判「高度重合」用。
+    private nonisolated static func bigramOverlap(_ a: String, _ b: String) -> Double {
+        func bigrams(_ text: String) -> Set<String> {
+            let chars = Array(text)
+            guard chars.count >= 2 else { return [text] }
+            return Set((0..<(chars.count - 1)).map { String(chars[$0...($0 + 1)]) })
+        }
+        let setA = bigrams(a)
+        let setB = bigrams(b)
+        let union = setA.union(setB).count
+        guard union > 0 else { return 0 }
+        return Double(setA.intersection(setB).count) / Double(union)
+    }
+
+    /// 说话更新后，把已显示评论里与新说话重合的清掉
+    /// （回声可能先于说话译文进评论区）。
+    private func pruneEchoLines() {
+        guard !lines.isEmpty, !speechEchoTexts.isEmpty else { return }
+        let kept = lines.filter { !Self.isEcho($0, of: speechEchoTexts) }
+        if kept != lines { lines = kept }
     }
 
     /// 文本指纹：只留字母数字小写，滚动位置变了指纹不变，去重靠它。
@@ -201,6 +296,8 @@ final class ScreenTextEngine: ObservableObject {
         let now = Date()
         var fresh: [String] = []
         for line in recognized {
+            // 把自己字幕读回去的行（与主播说话原文/译文重合）直接丢。
+            if Self.isEcho(line, of: speechEchoTexts) { continue }
             let key = Self.fingerprint(of: line)
             guard key.count >= 2, seenFingerprints[key] == nil else { continue }
             seenFingerprints[key] = now
@@ -224,8 +321,14 @@ final class ScreenTextEngine: ObservableObject {
                 translatedBatch.append(translated)
             }
             guard self.isEnabled else { return }
-            // 新的在前，只留最新 3 条，不刷屏不盖主播。
-            self.lines = Array((translatedBatch + self.lines).prefix(3))
+            // 译文阶段再拦一道：与主播说话重合的、礼物计数的不要
+            // （原文是英文时回声要翻完才看得出来，如 Come on→快点儿）。
+            let clean = translatedBatch.filter {
+                !Self.isEcho($0, of: self.speechEchoTexts)
+                    && !Self.isTranslatedGiftNoise($0)
+            }
+            // 新的在前，只留最新 2 条，评论区不刷屏不盖主播。
+            self.lines = Array((clean + self.lines).prefix(2))
         }
     }
 
