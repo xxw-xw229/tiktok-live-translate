@@ -546,7 +546,10 @@ struct ContentView: View {
             }
             // 中文多行完整显示（不设行数上限），长句按长度自动缩小
             // 字号（27→23→20），绝不省略号截断、后面出不来。
-            Text(engine.translatedText.isEmpty ? "正在听…" : engine.translatedText)
+            // 原文在、中文没到显示「翻译中…」，不许显示「正在听…」。
+            Text(engine.translatedText.isEmpty
+                ? (engine.originalText.isEmpty ? "正在听…" : "翻译中…")
+                : engine.translatedText)
                 .font(.system(
                     size: engine.translatedText.count > 60 ? 20
                         : engine.translatedText.count > 36 ? 23 : 27,

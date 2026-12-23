@@ -221,6 +221,21 @@ final class TranscriptionEngine: ObservableObject {
     private var consumedSentencePrefix = ""
     private var consumedGeneration = -1
     private var consumedLanguageID = ""
+    /// 静默清空时记下被清掉的全文（绑定代次+语言）：识别器在
+    /// 静音时反复回同一句 partial，若不拦，原文会被顶回来、
+    /// 音频泵下一拍又清空并作废在途翻译，中文永远落不了地，
+    /// 窗里就剩原文 +「正在听…」（真机截图）。同一代次同一句
+    /// 清掉后不再复活；全文变化（主播新开口）或任务重启才放行。
+    private var silenceClearedText = ""
+    private var silenceClearedGeneration = -1
+    private var silenceClearedLanguageID = ""
+    /// 在途翻译的原文和开始时间：看门狗靠它判断「原文还在、
+    /// 中文空着、却没在翻」，是就强制补翻，中文必须跟上。
+    private var translateInFlightSource: String?
+    private var translateInFlightSince = Date.distantPast
+    private var lastTranslateAttemptAt = Date.distantPast
+    /// 当前显示句的语言，看门狗补翻用。
+    private var displayedLanguage: SourceLanguage = .fallback
 
     init() {
         // 冷启动立刻查一次：闪退/重启后扩展可能还在跑，
@@ -302,6 +317,7 @@ final class TranscriptionEngine: ObservableObject {
         isRunning = true
         lastFullRecognizedText = ""
         consumedSentencePrefix = ""
+        silenceClearedText = ""
         lastTextChangeAt = Date()
         statusText = "正在启动…"
         Task {
@@ -344,6 +360,7 @@ final class TranscriptionEngine: ObservableObject {
         pendingTranslateTask?.cancel()
         pendingTranslateTask = nil
         pendingTranslate = nil
+        translateInFlightSource = nil
         audioLevel = 0
         recognitionStateText = "识别已停止"
         statusText = "已停止"
@@ -383,6 +400,7 @@ final class TranscriptionEngine: ObservableObject {
         evaluateProbeIfNeeded()
         checkRelockIfNeeded()
         checkSentenceTiming()
+        checkTranslationWatchdog()
         guard let ring else { return }
         let samples = ring.readAvailable()
         if samples.isEmpty {
@@ -1098,12 +1116,18 @@ final class TranscriptionEngine: ObservableObject {
             // 「正在听…」），评论区不受影响。在途翻译作废，
             // 免得清空后旧译文又冒出来。
             guard !originalText.isEmpty || !translatedText.isEmpty else { return }
+            // 记下被清掉的全文：同一代次同一句 partial 再回来
+            // 不许复活（见 silenceClearedText 说明），原文中文同清。
+            silenceClearedText = lastFullRecognizedText
+            silenceClearedGeneration = recognitionGeneration
+            silenceClearedLanguageID = activeLanguage.id
             originalText = ""
             translatedText = ""
             lastTranslatedSource = ""
             pendingTranslate = nil
             pendingTranslateTask?.cancel()
             pendingTranslateTask = nil
+            translateInFlightSource = nil
             translateSequence += 1
             publishSubtitle()
         } else if silence >= pauseSegmentSeconds,
@@ -1114,6 +1138,26 @@ final class TranscriptionEngine: ObservableObject {
             consumedGeneration = recognitionGeneration
             consumedLanguageID = activeLanguage.id
         }
+    }
+
+    /// 翻译看门狗（音频泵每 20ms 检查）：原文还在、中文空着、
+    /// 却没有在途翻译（被取消/被节流吞掉/任务丢了），或在途
+    /// 翻译 2 秒没回来，就强制补翻当前句。验收硬项：主播说话
+    /// 原文出来后中文必须跟上，不许停在「正在听…」。
+    private func checkTranslationWatchdog() {
+        guard isRunning, !isMusicShielded,
+              !originalText.isEmpty, translatedText.isEmpty else { return }
+        // 已排尾随补翻就等它（0.12 秒内触发），不重复翻。
+        if pendingTranslateTask != nil,
+           pendingTranslate?.text == originalText { return }
+        let now = Date()
+        if translateInFlightSource == originalText,
+           now.timeIntervalSince(translateInFlightSince) < 2 { return }
+        guard now.timeIntervalSince(lastTranslateAttemptAt) >= 0.5 else { return }
+        lastTranslatedSource = originalText
+        lastTranslateAt = now
+        translate(originalText, isFinal: false,
+                  language: displayedLanguage, recordHistory: false)
     }
 
     /// 从累积全文切出当前句：先去掉停顿基线之前的旧句，
@@ -1245,11 +1289,23 @@ final class TranscriptionEngine: ObservableObject {
         // 背景音乐屏蔽中：不更新字幕、不翻译、不记历史。
         // 识别本身照常跑，主播开口靠 handleResult 立刻解除。
         guard !isMusicShielded else { return }
+        // 静默清空过的同一句（同代次同语言）不许复活：识别器
+        // 静音时反复回同一 partial，顶回来只会被泵立刻再清掉
+        // 并作废翻译，中文永远出不来。任务重启后同文是新话，
+        // 按新开口处理并刷新静默计时。
+        let isSilenceClearedText = !silenceClearedText.isEmpty
+            && text == silenceClearedText
+        if isSilenceClearedText,
+           silenceClearedGeneration == recognitionGeneration,
+           silenceClearedLanguageID == language.id {
+            return
+        }
         // 自动换句：入参是整段累积文本，先切出当前这一句，
         // 显示和翻译都只用它，旧句不再堆着、也不反复重翻长串。
-        if text != lastFullRecognizedText {
+        if text != lastFullRecognizedText || isSilenceClearedText {
             lastFullRecognizedText = text
             lastTextChangeAt = Date()
+            silenceClearedText = ""
         }
         let sentence = currentSentence(from: text, language: language)
         guard !sentence.isEmpty else { return }
@@ -1262,6 +1318,7 @@ final class TranscriptionEngine: ObservableObject {
             translatedText = ""
         }
         originalText = sentence
+        displayedLanguage = language
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
             : "识别中（已出字）"
@@ -1270,7 +1327,18 @@ final class TranscriptionEngine: ObservableObject {
         // 被节流挡下的最新一句排尾随补翻：主播停顿、没有新 partial
         // 来触发时，节流窗口一过就把最后一句翻出来，不等定稿。
         let now = Date()
-        guard sentence != lastTranslatedSource else { return }
+        guard sentence != lastTranslatedSource else {
+            // 这句标过「已送翻」但中文还是空的、也没在途/待翻：
+            // 上次翻译被取消或吞掉了，立刻补翻，不干等看门狗。
+            if translatedText.isEmpty,
+               translateInFlightSource != sentence,
+               pendingTranslate?.text != sentence {
+                lastTranslateAt = now
+                translate(sentence, isFinal: isFinal, language: language,
+                          recordHistory: recordHistory)
+            }
+            return
+        }
         let sinceLast = now.timeIntervalSince(lastTranslateAt)
         guard isFinal || sinceLast >= translateThrottleSeconds else {
             pendingTranslate = (sentence, language)
@@ -1282,6 +1350,7 @@ final class TranscriptionEngine: ObservableObject {
                     self.pendingTranslateTask = nil
                     guard self.isRunning,
                           let pending = self.pendingTranslate,
+                          pending.text == self.originalText,
                           pending.text != self.lastTranslatedSource else { return }
                     self.pendingTranslate = nil
                     self.lastTranslatedSource = pending.text
@@ -1306,14 +1375,19 @@ final class TranscriptionEngine: ObservableObject {
         _ text: String,
         isFinal: Bool,
         language: SourceLanguage,
-        recordHistory: Bool
+        recordHistory: Bool,
+        isRetry: Bool = false
     ) {
         translateSequence += 1
         let sequence = translateSequence
+        lastTranslateAttemptAt = Date()
+        translateInFlightSource = text
+        translateInFlightSince = Date()
         let sourceCode = language.translationCode
         let cacheKey = "\(sourceCode)|\(text)"
         // 译文缓存命中直接上屏，零等待。
         if let cached = translationCache[cacheKey] {
+            translateInFlightSource = nil
             translatedText = cached
             if isFinal, recordHistory {
                 appendHistory(original: text, translated: cached)
@@ -1348,16 +1422,32 @@ final class TranscriptionEngine: ObservableObject {
                 self.translationCache[cacheKey] = response.targetText
                 // 只认最新一次翻译，旧的晚回来不覆盖新字幕。
                 guard sequence == self.translateSequence else { return }
+                self.translateInFlightSource = nil
                 self.translatedText = response.targetText
                 if isFinal, recordHistory {
                     self.appendHistory(original: text, translated: response.targetText)
                 }
                 self.publishSubtitle()
             } catch {
-                // 被新句取消的旧翻译直接丢，不把原文顶上盖新字幕。
-                if Task.isCancelled { return }
-                // 语言包没下好或翻译失败：先把原文顶上，不让字幕窗空白。
+                // 被新句/清空/停止顶掉的旧翻译直接丢，不盖新字幕。
                 guard sequence == self.translateSequence else { return }
+                // 当前句翻译失败或被取消：取消旧任务可能把复用的
+                // session 毒化，新句跟着失败。换全新 session
+                // 重试一次，中文必须跟上，不停在「正在听…」。
+                if !isRetry, self.isRunning, !self.isMusicShielded,
+                   self.originalText == text {
+                    self.cachedSession = nil
+                    self.cachedSessionCode = ""
+                    self.translate(text, isFinal: isFinal,
+                                   language: language,
+                                   recordHistory: recordHistory,
+                                   isRetry: true)
+                    return
+                }
+                self.translateInFlightSource = nil
+                // 亲手停止后被取消的，不把原文顶上。
+                if Task.isCancelled { return }
+                // 语言包没下好或重试仍失败：先把原文顶上，不让字幕窗空白。
                 self.translatedText = text
                 self.languagePackText = "翻译语言包没就绪，先显示原文"
                 if isFinal, recordHistory {

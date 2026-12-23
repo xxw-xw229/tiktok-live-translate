@@ -183,7 +183,26 @@ final class ScreenTextEngine: ObservableObject {
         // 礼物计数噪声：「27 fireworks」「x27 rose」这类数字打头
         // 带礼物词的不是评论，不要。
         if isGiftCountNoise(text) { return false }
+        // 符号打头的极短垃圾行（真机「× aes」）：OCR 把图标/
+        // 计数残片读成符号+几个字母，不是评论。
+        if isSymbolGarbage(text) { return false }
         return true
+    }
+
+    /// 符号垃圾判定：符号打头且字母不足 5 个，如「× aes」
+    /// 「♪ abc」。正常短评论（lol/omg/wow/hi/yes/love/nice 等）
+    /// 和字母够多的行（「❤️ love you」）放行，不误杀。
+    private nonisolated static func isSymbolGarbage(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard let first = trimmed.first,
+              !first.isLetter, !first.isNumber else { return false }
+        let letters = trimmed.filter(\.isLetter)
+        guard letters.count < 5 else { return false }
+        let commonShort: Set<String> = [
+            "lol", "omg", "wow", "hi", "yes", "no", "ok", "thx",
+            "love", "nice",
+        ]
+        return !commonShort.contains(String(letters).lowercased())
     }
 
     /// 礼物计数噪声判定（原文阶段）：以数字（可带 x/×）开头，
@@ -333,6 +352,7 @@ final class ScreenTextEngine: ObservableObject {
             let clean = translatedBatch.filter {
                 !Self.isEcho($0, of: self.speechEchoTexts)
                     && !Self.isTranslatedGiftNoise($0)
+                    && !Self.isSymbolGarbage($0)
             }
             // 新的在前，只留最新 2 条，评论区不刷屏不盖主播。
             self.lines = Array((clean + self.lines).prefix(2))

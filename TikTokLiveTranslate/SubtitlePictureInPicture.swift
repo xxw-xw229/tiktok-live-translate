@@ -551,7 +551,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     /// 新字幕到了就立刻刷一帧（限频合并，尾帧不丢）。
     func update(original: String, translated: String) {
-        let next = translated.isEmpty ? "正在听…" : translated
+        // 原文非空时绝不显示「正在听…」：中文没到是「翻译中…」，
+        // 原文中文同生同清，只有都空才算在听（真机截图教训）。
+        let next = translated.isEmpty
+            ? (original.isEmpty ? "正在听…" : "翻译中…")
+            : translated
         // 文字没变就不渲染新帧（原文/译文两个 onChange 会重复触发）。
         guard original != currentOriginal || next != currentTranslated else { return }
         currentOriginal = original
