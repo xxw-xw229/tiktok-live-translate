@@ -191,6 +191,26 @@ final class TranscriptionEngine: ObservableObject {
     /// 由尾随任务补翻（见 handleRecognized），停顿也不会漏字。
     /// 零延迟不可能（要先听到词才能识别），界面不承诺零延迟。
     private let translateThrottleSeconds: TimeInterval = 0.12
+    // 自动换句/清空：partial 是整段累积文本，不分句就会越堆越长
+    // （真机截图一长串英文不清掉）。显示和翻译只用当前这一句。
+    /// 主播停顿这么久再开口，旧句清掉、新句单独显示。
+    private let pauseSegmentSeconds: TimeInterval = 1.2
+    /// 主播停说话这么久，字幕窗原文+中文自动清空，不挂旧话。
+    private let silenceClearSeconds: TimeInterval = 4.0
+    /// 单句显示上限（英文字符；中日韩泰等无空格文字用更小上限）。
+    private let maxSentenceChars = 80
+    private let maxSentenceCharsNoSpace = 48
+    /// 最近一次识别全文（累积文本）和它最后变化的时间。
+    /// 停顿/静默判定看「文本没再变」，不看回调次数——
+    /// 静音时识别器可能反复回同一句 partial。
+    private var lastFullRecognizedText = ""
+    private var lastTextChangeAt = Date.distantPast
+    /// 已消费掉的旧句前缀（停顿换句时记下当时的全文，
+    /// 之后只显示它后面的新话）。绑定识别代次和语言：
+    /// 任务重启或探测换路后全文重新累积，旧基线作废。
+    private var consumedSentencePrefix = ""
+    private var consumedGeneration = -1
+    private var consumedLanguageID = ""
 
     // MARK: - 模式切换
 
@@ -231,6 +251,9 @@ final class TranscriptionEngine: ObservableObject {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        lastFullRecognizedText = ""
+        consumedSentencePrefix = ""
+        lastTextChangeAt = Date()
         statusText = "正在启动…"
         Task {
             let authorized = await requestSpeechAuthorization()
@@ -309,6 +332,7 @@ final class TranscriptionEngine: ObservableObject {
         refreshBroadcastState()
         evaluateProbeIfNeeded()
         checkRelockIfNeeded()
+        checkSentenceTiming()
         guard let ring else { return }
         let samples = ring.readAvailable()
         if samples.isEmpty {
@@ -978,6 +1002,158 @@ final class TranscriptionEngine: ObservableObject {
         lanes = []
     }
 
+    // MARK: - 自动换句与自动清空
+
+    /// 停顿换句 + 静默清空，音频泵每 20ms 检查一次。
+    /// 屏蔽背景音乐时不跑：窗里是「背景音乐，已屏蔽」提示，
+    /// 清空字幕会把提示顶掉。
+    private func checkSentenceTiming() {
+        guard isRunning, !isMusicShielded,
+              !lastFullRecognizedText.isEmpty else { return }
+        let silence = Date().timeIntervalSince(lastTextChangeAt)
+        if silence >= silenceClearSeconds {
+            // 停说话约 4 秒：原文+中文自动清空（窗里显示淡字
+            // 「正在听…」），评论区不受影响。在途翻译作废，
+            // 免得清空后旧译文又冒出来。
+            guard !originalText.isEmpty || !translatedText.isEmpty else { return }
+            originalText = ""
+            translatedText = ""
+            lastTranslatedSource = ""
+            pendingTranslate = nil
+            pendingTranslateTask?.cancel()
+            pendingTranslateTask = nil
+            translateSequence += 1
+            publishSubtitle()
+        } else if silence >= pauseSegmentSeconds,
+                  consumedSentencePrefix != lastFullRecognizedText {
+            // 停顿约 1.2 秒：记下旧句为已消费基线。旧句先留着
+            // 给用户看完，主播再开口时只显示基线后面的新话。
+            consumedSentencePrefix = lastFullRecognizedText
+            consumedGeneration = recognitionGeneration
+            consumedLanguageID = activeLanguage.id
+        }
+    }
+
+    /// 从累积全文切出当前句：先去掉停顿基线之前的旧句，
+    /// 再按句末标点切最后一句，最后超长只留尾部。
+    private func currentSentence(from rawText: String,
+                                 language: SourceLanguage) -> String {
+        var text = rawText
+        if consumedGeneration != recognitionGeneration
+            || consumedLanguageID != language.id {
+            // 识别任务重启/探测换路：全文重新累积，旧基线作废。
+            consumedSentencePrefix = ""
+            consumedGeneration = recognitionGeneration
+            consumedLanguageID = language.id
+        }
+        if !consumedSentencePrefix.isEmpty {
+            if text.hasPrefix(consumedSentencePrefix) {
+                text = String(text.dropFirst(consumedSentencePrefix.count))
+            } else if text.count > consumedSentencePrefix.count,
+                      Self.commonPrefixLength(text, consumedSentencePrefix)
+                          >= consumedSentencePrefix.count * 3 / 5 {
+                // 旧句尾部被 partial 修正过、前缀对不齐：
+                // 按基线长度切，再跳到下一个词界，避免半个词开头。
+                let cut = text.index(text.startIndex,
+                                     offsetBy: consumedSentencePrefix.count)
+                var suffix = String(text[cut...])
+                if let space = suffix.firstIndex(of: " "),
+                   suffix.distance(from: suffix.startIndex, to: space) <= 12 {
+                    suffix = String(suffix[suffix.index(after: space)...])
+                }
+                text = suffix
+            } else {
+                // 全文比基线还短或面目全非：识别器已重新开始，
+                // 整段就是新句。
+                consumedSentencePrefix = ""
+            }
+        }
+        text = Self.afterLastSentenceTerminator(text)
+        text = Self.tailAtWordBoundary(
+            text,
+            maxChars: Self.usesNoSpaceScript(text)
+                ? maxSentenceCharsNoSpace : maxSentenceChars)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 取最后一个句末标点之后的新句。标点在句尾（后面没新话）
+    /// 时整句保留，等下一句开始再换。缩写（Mr. 等）和小数
+    /// （3.5）不算句末；英文句号后须跟空格+大写/数字才切，
+    /// 防 e.g. 这类误切——没切到的靠停顿和超长兜底。
+    private static func afterLastSentenceTerminator(_ text: String) -> String {
+        let terminators: Set<Character> = [".", "!", "?", "。", "！", "？", "…"]
+        let abbreviations: Set<String> = [
+            "mr", "mrs", "ms", "dr", "st", "vs", "etc", "prof", "sr", "jr",
+        ]
+        var cutIndex: String.Index?
+        var index = text.startIndex
+        while index < text.endIndex {
+            let char = text[index]
+            let next = text.index(after: index)
+            if terminators.contains(char), next < text.endIndex {
+                let rest = text[next...]
+                    .trimmingCharacters(in: .whitespaces)
+                if rest.count >= 2 {
+                    let isCJKTerminator = char == "。" || char == "！" || char == "？"
+                    let first = rest.first!
+                    let prevIsDigit = index > text.startIndex
+                        && text[text.index(before: index)].isNumber
+                    let wordBefore = text[..<index]
+                        .split(separator: " ").last.map(String.init) ?? ""
+                    let isAbbreviation = char == "."
+                        && abbreviations.contains(wordBefore.lowercased())
+                    let boundaryOK = isCJKTerminator
+                        || first.isUppercase || first.isNumber
+                        || usesNoSpaceScript(String(first))
+                    if boundaryOK, !isAbbreviation,
+                       !(prevIsDigit && first.isNumber) {
+                        cutIndex = next
+                    }
+                }
+            }
+            index = next
+        }
+        guard let cutIndex else { return text }
+        return String(text[cutIndex...])
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    /// 超长只显示最后部分，在词界断开不切半个词。
+    /// 不重启识别任务强制新句：重启有丢话和撞错风险，
+    /// 显示/翻译都已只用尾部，累积全文不再影响字幕。
+    private static func tailAtWordBoundary(_ text: String,
+                                           maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        var tail = String(text.suffix(maxChars))
+        if let space = tail.firstIndex(of: " "),
+           tail.distance(from: tail.startIndex, to: space) <= 20 {
+            tail = String(tail[tail.index(after: space)...])
+        }
+        return tail.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// 中日韩/泰/老挝/高棉/缅甸等无空格文字判定（超长上限更小）。
+    private static func usesNoSpaceScript(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)   // 汉字
+                || (0x3040...0x30FF).contains(scalar.value) // 日文假名
+                || (0xAC00...0xD7AF).contains(scalar.value) // 韩文
+                || (0x0E00...0x0E7F).contains(scalar.value) // 泰文
+                || (0x0E80...0x0EFF).contains(scalar.value) // 老挝文
+                || (0x1780...0x17FF).contains(scalar.value) // 高棉文
+                || (0x1000...0x109F).contains(scalar.value) // 缅甸文
+        }
+    }
+
+    private static func commonPrefixLength(_ a: String, _ b: String) -> Int {
+        var count = 0
+        for (x, y) in zip(a, b) {
+            guard x == y else { break }
+            count += 1
+        }
+        return count
+    }
+
     private func handleRecognized(
         _ text: String,
         isFinal: Bool,
@@ -987,7 +1163,23 @@ final class TranscriptionEngine: ObservableObject {
         // 背景音乐屏蔽中：不更新字幕、不翻译、不记历史。
         // 识别本身照常跑，主播开口靠 handleResult 立刻解除。
         guard !isMusicShielded else { return }
-        originalText = text
+        // 自动换句：入参是整段累积文本，先切出当前这一句，
+        // 显示和翻译都只用它，旧句不再堆着、也不反复重翻长串。
+        if text != lastFullRecognizedText {
+            lastFullRecognizedText = text
+            lastTextChangeAt = Date()
+        }
+        let sentence = currentSentence(from: text, language: language)
+        guard !sentence.isEmpty else { return }
+        // 换了新句（和上一句原文几乎没有共同前缀）时先清掉旧中文，
+        // 免得新英文下面挂着上一句的翻译；partial 局部修正
+        // 共同前缀很长，不触发，不会闪烁。
+        if !originalText.isEmpty, !translatedText.isEmpty,
+           Self.commonPrefixLength(originalText, sentence)
+               < min(originalText.count, sentence.count) / 2 {
+            translatedText = ""
+        }
+        originalText = sentence
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
             : "识别中（已出字）"
@@ -996,10 +1188,10 @@ final class TranscriptionEngine: ObservableObject {
         // 被节流挡下的最新一句排尾随补翻：主播停顿、没有新 partial
         // 来触发时，节流窗口一过就把最后一句翻出来，不等定稿。
         let now = Date()
-        guard text != lastTranslatedSource else { return }
+        guard sentence != lastTranslatedSource else { return }
         let sinceLast = now.timeIntervalSince(lastTranslateAt)
         guard isFinal || sinceLast >= translateThrottleSeconds else {
-            pendingTranslate = (text, language)
+            pendingTranslate = (sentence, language)
             if pendingTranslateTask == nil {
                 let wait = translateThrottleSeconds - sinceLast
                 pendingTranslateTask = Task { @MainActor [weak self] in
@@ -1020,9 +1212,9 @@ final class TranscriptionEngine: ObservableObject {
             return
         }
         pendingTranslate = nil
-        lastTranslatedSource = text
+        lastTranslatedSource = sentence
         lastTranslateAt = now
-        translate(text, isFinal: isFinal, language: language,
+        translate(sentence, isFinal: isFinal, language: language,
                   recordHistory: recordHistory)
     }
 
