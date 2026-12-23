@@ -546,30 +546,30 @@ struct ContentView: View {
             Text("主播说的话")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
-            if pip.bilingual, !engine.originalText.isEmpty {
-                // 原文多行完整显示（不设行数上限），长句自动缩小字号，
-                // 绝不省略号截断（build7 真机截断修法，主 App 同步）。
-                Text(engine.originalText)
-                    .font(.system(size: engine.originalText.count > 120 ? 13 : 15))
+            if pip.bilingual {
+                // 原文区固定保留高度、字号固定：原文出现/变长时
+                // 中文不上下跳、不因字号档位切换一闪一闪。
+                Text(engine.originalText.isEmpty ? " " : engine.originalText)
+                    .font(.system(size: 15))
                     .foregroundStyle(Theme.textSecondary)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 42,
+                           alignment: .topLeading)
                     .padding(.top, 10)
             }
             // 中文多行完整显示（不设行数上限），长句按长度自动缩小
             // 字号（27→23→20），绝不省略号截断、后面出不来。
             // 不显示占位字：没译文留空，译文到了直接显示。
             Text(engine.translatedText.isEmpty ? " " : engine.translatedText)
-                .font(.system(
-                    size: engine.translatedText.count > 60 ? 20
-                        : engine.translatedText.count > 36 ? 23 : 27,
-                    weight: .semibold
-                ))
+                // 字号固定并允许自动缩小到 70%，长度变化不跳档闪烁。
+                .font(.system(size: 27, weight: .semibold))
+                .minimumScaleFactor(0.7)
                 .foregroundStyle(.white)
                 .lineSpacing(6)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 72,
+                       alignment: .topLeading)
                 .padding(.top, 6)
 
             // 细分隔线：说话和评论一眼分清，绝不混排。
@@ -587,6 +587,8 @@ struct ContentView: View {
                 Text(screenTextEnabled ? "暂无评论翻译" : "屏幕评论翻译已关闭（设置里可打开）")
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.textTertiary)
+                    .frame(maxWidth: .infinity, minHeight: 48,
+                           alignment: .topLeading)
                     .padding(.top, 8)
             } else {
                 VStack(alignment: .leading, spacing: 5) {
@@ -600,6 +602,8 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .frame(maxWidth: .infinity, minHeight: 48,
+                       alignment: .topLeading)
                 .padding(.top, 8)
             }
         }

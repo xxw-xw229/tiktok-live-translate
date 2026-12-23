@@ -36,6 +36,11 @@ final class ScreenTextEngine: ObservableObject {
     private var translationCache: [String: String] = [:]
     /// 连续有帧但读不到字的次数，判断黑屏/无字用。
     private var emptyFrameStreak = 0
+    /// 评论区稳定显示：新评论译好才整批替换，旧评论先留着；
+    /// 两批之间至少停 0.8 秒，期间只保留最新一批，防整区闪烁。
+    private var lastLinesPublishAt = Date.distantPast
+    private var pendingLines: [String]?
+    private var pendingLinesTask: Task<Void, Never>?
     /// 主播当前说话的中文译文 + 原文（ContentView 同步进来）。
     /// 屏幕 OCR 会把自己的字幕窗/预览读回去，凡是和说话相同或
     /// 高度重合的行一律过滤，不让评论区混进主播的话。
@@ -51,6 +56,9 @@ final class ScreenTextEngine: ObservableObject {
         defaults?.set(enabled, forKey: SharedConfig.screenTextEnabledKey)
         defaults?.synchronize()
         if !enabled {
+            pendingLines = nil
+            pendingLinesTask?.cancel()
+            pendingLinesTask = nil
             lines = []
             statusText = "屏幕文字：已关闭"
         } else if isRunning {
@@ -287,7 +295,7 @@ final class ScreenTextEngine: ObservableObject {
     private func pruneEchoLines() {
         guard !lines.isEmpty, !speechEchoTexts.isEmpty else { return }
         let kept = lines.filter { !Self.isEcho($0, of: speechEchoTexts) }
-        if kept != lines { lines = kept }
+        if kept != lines { publishLines(kept) }
     }
 
     /// 文本指纹：只留字母数字小写，滚动位置变了指纹不变，去重靠它。
@@ -355,7 +363,43 @@ final class ScreenTextEngine: ObservableObject {
                     && !Self.isSymbolGarbage($0)
             }
             // 新的在前，只留最新 2 条，评论区不刷屏不盖主播。
-            self.lines = Array((clean + self.lines).prefix(2))
+            // clean 为空时不发布，旧评论继续留着，不闪空。
+            if !clean.isEmpty {
+                self.publishLines(Array((clean + self.lines).prefix(2)))
+            }
+        }
+    }
+
+    private func publishLines(_ next: [String]) {
+        guard next != lines else {
+            pendingLines = nil
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastLinesPublishAt)
+        if lines.isEmpty || elapsed >= 0.8 {
+            pendingLines = nil
+            pendingLinesTask?.cancel()
+            pendingLinesTask = nil
+            lines = next
+            lastLinesPublishAt = Date()
+            return
+        }
+        pendingLines = next
+        guard pendingLinesTask == nil else { return }
+        pendingLinesTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64((0.8 - elapsed) * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingLinesTask = nil
+            guard self.isEnabled, let pending = self.pendingLines else {
+                self.pendingLines = nil
+                return
+            }
+            self.pendingLines = nil
+            if pending != self.lines {
+                self.lines = pending
+                self.lastLinesPublishAt = Date()
+            }
         }
     }
 

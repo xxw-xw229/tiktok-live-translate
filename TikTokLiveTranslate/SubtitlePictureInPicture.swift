@@ -273,6 +273,10 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 文字更新限频：距上次喂帧太近时合并，稍后补喂尾帧。
     private var lastEnqueueDate = Date.distantPast
     private var trailingEnqueueTask: Task<Void, Never>?
+    /// 上一帧内容签名：心跳/重复更新内容没变就不重喂同画面，
+    /// 防同帧反复喂入造成一闪一闪。force 只绕限频，不绕去重；
+    /// 启动/改尺寸/层失败恢复时清签名强制补帧。
+    private var lastFrameSignature = ""
 
     /// 已生效的字幕帧尺寸。滑杆拖动时先只改目标尺寸，
     /// 防抖到期 applyWindowSize 才把 applied 切过去，
@@ -381,6 +385,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             view.layer.addSublayer(displayLayer)
         }
         prepareController()
+        lastFrameSignature = ""
         enqueueFrame(force: true)
     }
 
@@ -470,6 +475,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         if isActive {
             pendingStart = false
             stateText = "字幕窗已飘出"
+            lastFrameSignature = ""
             enqueueFrame(force: true)
             return
         }
@@ -487,6 +493,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         activateAudioSession()
         prepareController()
         syncTimebase()
+        lastFrameSignature = ""
         enqueueFrame(force: true)
 
         let foreground = UIApplication.shared.applicationState == .active
@@ -536,6 +543,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
               target.height >= 240, target.height <= 900 else { return }
         appliedFrameSize = target
         makePixelBufferPool()
+        lastFrameSignature = ""
         enqueueFrame(force: true)
         guard isActive,
               UIApplication.shared.applicationState == .active else { return }
@@ -652,6 +660,20 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 喂一帧字幕画面。force=true 时无视限频（心跳、启动、设置变更）；
     /// 普通文字更新限频约 20 帧/秒，太密的合并成尾帧补喂，不丢最新字。
     private func enqueueFrame(force: Bool = false) {
+        let signature = [
+            bilingual ? currentOriginal : "",
+            currentTranslated,
+            currentScreenLines.joined(separator: "\u{1}"),
+            languageLabel,
+            fontSize.rawValue,
+            "\(Int(frameSize.width))x\(Int(frameSize.height))",
+            "\(frameFontScale)",
+        ].joined(separator: "\u{2}")
+        // 内容完全相同（心跳帧/重复 onChange）不重渲染不重喂。
+        if signature == lastFrameSignature,
+           displayLayer.status != .failed {
+            return
+        }
         let now = Date()
         if !force, now.timeIntervalSince(lastEnqueueDate) < 0.05 {
             scheduleTrailingEnqueue()
@@ -666,9 +688,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
                 let nsError = error as NSError
                 lastStartError = "显示层失败 \(nsError.domain) \(nsError.code)"
             }
+            // 只 flush 不移除当前画面：flushAndRemoveImage 会先
+            // 变空白再等下一帧，本身就是一次闪烁。
             displayLayer.flush()
-            displayLayer.flushAndRemoveImage()
             syncTimebase()
+            lastFrameSignature = ""
         }
 
         // 层没准备好时硬喂会把层打进 failed（黑窗帮凶）。
@@ -741,6 +765,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         }
 
         displayLayer.enqueue(sampleBuffer)
+        lastFrameSignature = signature
         enqueuedFrameCount += 1
         lastFrameDate = Date()
     }
@@ -752,6 +777,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
             guard let self, !Task.isCancelled else { return }
             self.trailingEnqueueTask = nil
+            lastFrameSignature = ""
             self.enqueueFrame(force: true)
         }
     }
@@ -769,6 +795,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureControllerDelegate {
             self.stateText = "字幕窗已飘出"
             // 窗刚飘出立刻补一帧，窗里马上是最新字幕而不是占位黑。
             self.syncTimebase()
+            lastFrameSignature = ""
             self.enqueueFrame(force: true)
             self.refreshFrameDiagnostic()
         }
@@ -836,6 +863,7 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
         guard playing else { return }
         Task { @MainActor in
             self.syncTimebase()
+            lastFrameSignature = ""
             self.enqueueFrame(force: true)
         }
     }
@@ -988,21 +1016,20 @@ enum SubtitleRenderer {
         // 绝不省略号截断（build7 真机中文一行截断的修法）。
         // 窄窗原文换行更多，给高一点；太矮时原文区让位给中文。
         let originalBase: CGFloat = size.width < 560 ? 72 : 56
-        let originalHeight: CGFloat = original.isEmpty
-            ? 0 : originalBase * min(layoutScale, 1)
+        // 原文区高度固定保留：原文出现/消失时中文不上下跳。
+        let originalHeight: CGFloat = originalBase * min(layoutScale, 1)
         let translatedY: CGFloat = 44 * layoutScale + originalHeight
-            + (original.isEmpty ? 0 : 4 * layoutScale)
+            + 4 * layoutScale
         // 评论区随窗高缩放但设上下限：小档别挤没、大档别占太满。
         // 太矮（<340）优先保中文区：评论区压到约三成高、只显示 1 条。
-        let commentAreaHeight: CGFloat = hasScreen
-            ? (size.height < 340
-                ? min(88, max(58, size.height * 0.30))
-                : min(max(144 * layoutScale, 110), 210))
-            : 0
+        // 评论区高度同样固定保留：评论来/走时中文区不缩放跳动。
+        let commentAreaHeight: CGFloat = size.height < 340
+            ? min(88, max(58, size.height * 0.30))
+            : min(max(144 * layoutScale, 110), 210)
         let translatedHeight = max(
             40,
             size.height - translatedY - commentAreaHeight
-                - (hasScreen ? 12 : 16) * layoutScale
+                - 12 * layoutScale
         )
 
         // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空），
@@ -1071,7 +1098,7 @@ enum SubtitleRenderer {
         // 下区「屏幕评论」：细线分隔 + 标签一行 + 评论小字淡字最多 2 条，
         // 每条单独排版、最多 2 行换行完整显示（长了缩字号/显示尾部），
         // 字号明显小于上区说话大字，绝不和说话混排、不截断。
-        if hasScreen {
+        do {
             let dividerY = size.height - commentAreaHeight
             UIColor(white: 1, alpha: 0.10).setFill()
             UIBezierPath(

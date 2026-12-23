@@ -144,6 +144,16 @@ final class TranscriptionEngine: ObservableObject {
     private var lowConfidenceFinals = 0
     private var recognitionStartedAt = Date()
     private var lastTranslatedSource = ""
+    /// 当前屏幕上译文对应的原文。换新句时旧译文先留着，
+    /// 新译文到了才替换，绝不先清成空白（2.6 真机闪烁主因）。
+    private var displayedTranslationSource = ""
+    /// 译文最短显示时长：连续快说时新译文太密会一闪一闪，
+    /// 每句至少停 0.55 秒，期间只保留最新一句排队替换。
+    /// 翻译本身照常全速跑，不牺牲识别/翻译速度。
+    private let minTranslationDisplaySeconds: TimeInterval = 0.55
+    private var lastTranslationDisplayAt = Date.distantPast
+    private var pendingDisplayTranslation: (source: String, translated: String)?
+    private var pendingDisplayTask: Task<Void, Never>?
     /// 翻译单飞队列：在途只跑一句，期间来的新半句只留最新一句排队，
     /// 在途完成立刻翻排队句。绝不取消在途翻译——2.3 起每来新半句
     /// 就取消旧任务、还复用同一个 session，苹果 TranslationError
@@ -361,6 +371,9 @@ final class TranscriptionEngine: ObservableObject {
         pendingSamples = []
         queuedTranslate = nil
         translateInFlightSource = nil
+        pendingDisplayTranslation = nil
+        pendingDisplayTask?.cancel()
+        pendingDisplayTask = nil
         audioLevel = 0
         recognitionStateText = "识别已停止"
         statusText = "已停止"
@@ -1167,6 +1180,10 @@ final class TranscriptionEngine: ObservableObject {
             originalText = ""
             translatedText = ""
             lastTranslatedSource = ""
+            displayedTranslationSource = ""
+            pendingDisplayTranslation = nil
+            pendingDisplayTask?.cancel()
+            pendingDisplayTask = nil
             queuedTranslate = nil
             // 在途翻译不取消（取消会毒化 session），回来后因
             // 原文已清空会被判过期丢弃，不盖「正在听…」。
@@ -1185,8 +1202,10 @@ final class TranscriptionEngine: ObservableObject {
     /// 排队，就补翻当前句。单飞队列正常时很少触发，只兜底。
     private func checkTranslationWatchdog() {
         guard isRunning, !isMusicShielded,
-              !originalText.isEmpty, translatedText.isEmpty,
+              !originalText.isEmpty,
+              translatedText.isEmpty || displayedTranslationSource != originalText,
               translateInFlightSource == nil, queuedTranslate == nil,
+              pendingDisplayTranslation == nil,
               Date().timeIntervalSince(lastTranslateAttemptAt) >= 0.5
         else { return }
         requestTranslation(originalText, isFinal: false,
@@ -1342,15 +1361,11 @@ final class TranscriptionEngine: ObservableObject {
         }
         let sentence = currentSentence(from: text, language: language)
         guard !sentence.isEmpty else { return }
-        // 换了新句（和上一句原文几乎没有共同前缀）时先清掉旧中文，
-        // 免得新英文下面挂着上一句的翻译；partial 局部修正
-        // 共同前缀很长，不触发，不会闪烁。
-        if !originalText.isEmpty, !translatedText.isEmpty,
-           Self.commonPrefixLength(originalText, sentence)
-               < min(originalText.count, sentence.count) / 2 {
-            translatedText = ""
+        // 换新句绝不先清旧中文：旧译文留到新译文到达再直接替换。
+        // 旧版这里清成空白等翻译，连续说话就是字-空-字闪烁。
+        if sentence != originalText {
+            originalText = sentence
         }
-        originalText = sentence
         displayedLanguage = language
         recognitionStateText = isProbing
             ? "自动探测中（已出字）"
@@ -1358,11 +1373,66 @@ final class TranscriptionEngine: ObservableObject {
         // 半句立刻送翻：单飞队列保证同一时刻只翻一句，
         // 在途期间来的新半句只留最新一句排队，完成立刻接着翻。
         // 不节流、不取消——取消在途翻译正是中文不落地的根因。
-        if sentence == lastTranslatedSource, !translatedText.isEmpty {
+        if sentence == displayedTranslationSource, !translatedText.isEmpty {
             return
         }
         requestTranslation(sentence, isFinal: isFinal,
                            language: language, recordHistory: recordHistory)
+    }
+
+    /// 译文上屏稳定器：当前译文还没显示满最短时长时，
+    /// 新译文只留最新一句排队，到点直接替换；中间不清空。
+    /// 第一句/当前为空立刻上屏，不增加首字延迟。
+    private func showTranslation(source: String, translated: String) {
+        guard translated != translatedText || source != displayedTranslationSource else {
+            pendingDisplayTranslation = nil
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastTranslationDisplayAt)
+        // 用户定版：保留当前一句，下一句译文到了立刻换。
+        // 只有同一句的半句修正才受最短显示时长约束防闪；
+        // 真正的新一句（与当前显示原文互不为前缀）不等待。
+        let isNextSentence = displayedTranslationSource.isEmpty
+            || (!source.hasPrefix(displayedTranslationSource)
+                && !displayedTranslationSource.hasPrefix(source))
+        if translatedText.isEmpty || isNextSentence
+            || elapsed >= minTranslationDisplaySeconds {
+            pendingDisplayTranslation = nil
+            pendingDisplayTask?.cancel()
+            pendingDisplayTask = nil
+            translatedText = translated
+            displayedTranslationSource = source
+            lastTranslationDisplayAt = Date()
+            publishSubtitle()
+            return
+        }
+        pendingDisplayTranslation = (source, translated)
+        guard pendingDisplayTask == nil else { return }
+        let wait = minTranslationDisplaySeconds - elapsed
+        pendingDisplayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingDisplayTask = nil
+            guard let pending = self.pendingDisplayTranslation,
+                  self.isRunning, !self.isMusicShielded,
+                  !self.originalText.isEmpty else {
+                self.pendingDisplayTranslation = nil
+                return
+            }
+            self.pendingDisplayTranslation = nil
+            self.translatedText = pending.translated
+            self.displayedTranslationSource = pending.source
+            self.lastTranslationDisplayAt = Date()
+            self.publishSubtitle()
+            // 显示的仍落后于当前原文且没人在翻时，立刻补翻最新句。
+            if self.displayedTranslationSource != self.originalText,
+               self.translateInFlightSource == nil,
+               self.queuedTranslate == nil {
+                self.requestTranslation(self.originalText, isFinal: false,
+                                        language: self.displayedLanguage,
+                                        recordHistory: false)
+            }
+        }
     }
 
     // MARK: - Translation 翻译（iOS 26 本机翻译，单飞队列）
@@ -1378,7 +1448,7 @@ final class TranscriptionEngine: ObservableObject {
         let cacheKey = "\(language.translationCode)|\(text)"
         if let cached = translationCache[cacheKey] {
             if text == originalText || originalText.hasPrefix(text) {
-                translatedText = cached
+                showTranslation(source: text, translated: cached)
                 lastTranslatedSource = text
                 lastTranslationError = ""
                 if isFinal, recordHistory {
@@ -1444,16 +1514,19 @@ final class TranscriptionEngine: ObservableObject {
         // 这句还相关吗：原文没变、或原文是它的后续半句（主播还在
         // 说同一句）都上屏——译文比原文旧半个词也比没有强，
         // 排队句马上会刷新。原文已换新句/已清空则丢弃不盖字幕。
+        // 原文已换新句时，这句译文仍比更旧的显示译文新，
+        // 可以先上屏等排队的新句译文替换；只有静默清空
+        // （原文为空）才丢弃，防旧译文复活。
         let stillRelevant = !originalText.isEmpty
-            && (originalText == text || originalText.hasPrefix(text))
         if let translated {
             if translationCache.count > 200 { translationCache.removeAll() }
             translationCache["\(language.translationCode)|\(text)"] = translated
             lastTranslationError = ""
             // 缓存命中已把更新的译文上屏时，旧在途结果不许盖回去。
             if stillRelevant,
-               text == originalText || lastTranslatedSource == text {
-                translatedText = translated
+               text == originalText || lastTranslatedSource == text
+                || displayedTranslationSource != originalText {
+                showTranslation(source: text, translated: translated)
                 if isFinal, recordHistory {
                     appendHistory(original: text, translated: translated)
                 }
@@ -1465,7 +1538,12 @@ final class TranscriptionEngine: ObservableObject {
             lastTranslationError = reason
             languagePackText = reason
             if translatedText.isEmpty {
+                pendingDisplayTranslation = nil
+                pendingDisplayTask?.cancel()
+                pendingDisplayTask = nil
                 translatedText = reason
+                displayedTranslationSource = text
+                lastTranslationDisplayAt = Date()
                 publishSubtitle()
             }
             // 失败句不算已送翻，看门狗/新半句还能再试。
