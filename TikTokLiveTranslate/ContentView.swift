@@ -902,6 +902,29 @@ struct ContentView: View {
                     "默认关闭，避免吵。打开后只在没读主播时读最新一条评论，不跟主播抢声。"
                 )
             }
+            rowDivider
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    settingLabel(
+                        "朗读声音",
+                        "已经自动用手机里最好的中文女声，甜美自然、像人说话。当前声音：\(engine.narrationVoiceDescription)。如果还不够好听，去 iPhone「设置 → 辅助功能 → 朗读内容 → 声音 → 中文」，下载增强版或高级版，下载完软件会自动用最好的，不用重启。"
+                    )
+                    Spacer()
+                    Button {
+                        engine.previewNarration()
+                    } label: {
+                        Text("试听声音")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule().fill(Color.white.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
             if engine.speechNarrationEnabled || engine.commentNarrationEnabled {
                 rowDivider
                 VStack(alignment: .leading, spacing: 10) {

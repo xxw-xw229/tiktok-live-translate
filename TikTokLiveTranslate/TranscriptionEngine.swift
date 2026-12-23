@@ -63,24 +63,128 @@ private final class MusicClassifyObserver: NSObject, SNResultsObserving {
 /// 评论只在没人说话时读最新一条，绝不跟主播抢声、不吵。
 @MainActor
 private final class ChineseNarrator {
-    enum Kind { case speech, comment }
+    enum Kind { case speech, comment, preview }
     private let synthesizer = AVSpeechSynthesizer()
     private var currentKind: Kind?
     private var lastSpeechText = ""
     private var recentCommentTexts: [String] = []
 
+    /// 挑系统里最好的中文女声：高级（premium）> 增强（enhanced）
+    /// > 普通，女声优先，普通话（zh-CN）优先于其他中文变体，
+    /// 已知甜美女声（婷婷等）再加分，搞怪音色扣分。
+    /// 每次朗读现挑：用户去系统设置下载了高品质语音后，
+    /// 不用重启软件，下一次朗读就自动用上最好的。
+    static func bestChineseVoice() -> AVSpeechSynthesisVoice? {
+        let sweetNames = ["tingting", "婷婷", "meijia", "美嘉",
+                          "lili", "丽丽", "yue", "小月"]
+        func score(_ voice: AVSpeechSynthesisVoice) -> Int {
+            let language = voice.language.lowercased()
+            var value: Int
+            switch language {
+            case "zh-cn", "zh-hans-cn": value = 100
+            case "zh-hans": value = 90
+            case "zh": value = 70
+            default: value = 40 // zh-tw / zh-hk 等，只作兜底
+            }
+            switch voice.quality {
+            case .premium: value += 60
+            case .enhanced: value += 40
+            default: break
+            }
+            if voice.gender == .female { value += 30 }
+            let name = voice.name.lowercased()
+            let identifier = voice.identifier.lowercased()
+            if sweetNames.contains(where: {
+                name.contains($0) || identifier.contains($0)
+            }) { value += 15 }
+            if identifier.contains("premium") { value += 5 }
+            if identifier.contains("enhanced") { value += 3 }
+            if voice.voiceTraits.contains(.isNoveltyVoice) { value -= 80 }
+            if voice.voiceTraits.contains(.isPersonalVoice) { value -= 80 }
+            return value
+        }
+        let chinese = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix("zh")
+        }
+        return chinese.max(by: { score($0) < score($1) })
+            ?? AVSpeechSynthesisVoice(language: "zh-CN")
+    }
+
+    /// 当前会用的声音叫什么、什么品质，设置里显示给用户看，
+    /// 下载了高品质语音后能确认有没有用上。
+    static var voiceDescription: String {
+        guard let voice = bestChineseVoice() else { return "系统默认中文声音" }
+        let quality: String
+        switch voice.quality {
+        case .premium: quality = "高级版"
+        case .enhanced: quality = "增强版"
+        default: quality = "普通版"
+        }
+        return "\(voice.name)（\(quality)）"
+    }
+
+    /// 送读前清理：去符号表情、合并重复标点、数字读法自然，
+    /// 让停顿落在标点上、像人说话有呼吸感。
+    static func cleanForSpeech(_ text: String) -> String {
+        var result = text
+        func replace(_ pattern: String, _ template: String) {
+            result = result.replacingOccurrences(
+                of: pattern, with: template, options: .regularExpression)
+        }
+        // 网址、@用户名不读出来。
+        replace("https?://\\S+|www\\.\\S+", "")
+        replace("@[\\p{L}\\p{N}_.-]+", "")
+        // 钱和百分比读成中文说法，数字本身交给系统自然读。
+        replace("\\$\\s*(\\d+(?:\\.\\d+)?)", "$1美元")
+        replace("¥\\s*(\\d+(?:\\.\\d+)?)", "$1元")
+        replace("(\\d+(?:\\.\\d+)?)\\s*%", "百分之$1")
+        // 省略号、破折号变逗号停顿；重复标点合并成一个。
+        replace("[…]{1,}|\\.{3,}", "，")
+        replace("[—–~～]+", "，")
+        replace("([，。！？；：、,.!?;:])\\1+", "$1")
+        replace("[！!][？?]+|[？?][！!]+", "！")
+        // 去掉符号表情和括号本身（括号里的字保留）。
+        replace("[♪♫★☆♥♡●○■□▲△◆◇#*_=+\\\\/|<>^`]", "")
+        replace("[\\[\\]【】()（）{}「」『』《》“”\"']", "")
+        // 中文之间多余空格去掉，英文词间空格保留。
+        replace("(?<=[\\p{Han}])\\s+(?=[\\p{Han}，。！？；：、])", "")
+        replace("\\s+", " ")
+        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 句首残留标点去掉；句尾没标点补句号，语调自然落下。
+        replace("^[，。！？；：、,.!?;:]+", "")
+        if let last = result.last,
+           !"。！？.!?".contains(last) {
+            result += "。"
+        }
+        return result
+    }
+
     private func utterance(_ text: String, rate: Float) -> AVSpeechUtterance {
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-        utterance.rate = min(0.7, max(0.3, rate))
+        let utterance = AVSpeechUtterance(string: Self.cleanForSpeech(text))
+        utterance.voice = Self.bestChineseVoice()
+        utterance.rate = min(0.65, max(0.35, rate))
+        // 音调略高一点点更甜美，但不尖；句前句后留自然停顿。
+        utterance.pitchMultiplier = 1.08
+        utterance.preUtteranceDelay = 0.05
+        utterance.postUtteranceDelay = 0.15
         utterance.volume = 1
         return utterance
+    }
+
+    /// 试听：读一句示例，开关关着也能试，方便用户确认声音。
+    func preview(rate: Float) {
+        synthesizer.stopSpeaking(at: .immediate)
+        currentKind = .preview
+        synthesizer.speak(utterance(
+            "你好呀，我是小蟹专属的朗读声音。主播说的话，我会这样温柔地读给你听。",
+            rate: rate))
     }
 
     /// 读主播新一句译文：同一句不重复读；新句来打断旧句。
     func speakSpeech(_ text: String, rate: Float) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 2, clean != lastSpeechText else { return }
+        guard clean.count >= 2, clean != lastSpeechText,
+              Self.cleanForSpeech(clean).count >= 2 else { return }
         lastSpeechText = clean
         synthesizer.stopSpeaking(at: .immediate)
         currentKind = .speech
@@ -106,7 +210,8 @@ private final class ChineseNarrator {
             let chineseCount = clean.unicodeScalars.filter {
                 (0x4E00...0x9FFF).contains($0.value)
             }.count
-            guard chineseCount >= 2 else { continue }
+            guard chineseCount >= 2,
+                  Self.cleanForSpeech(clean).count >= 2 else { continue }
             currentKind = .comment
             synthesizer.speak(utterance(clean, rate: rate))
             return
@@ -544,6 +649,17 @@ final class TranscriptionEngine: ObservableObject {
     func narrateComments(lines: [String]) {
         guard commentNarrationEnabled, isRunning else { return }
         narrator.speakComment(lines: lines, rate: effectiveNarrationRate)
+    }
+
+    /// 当前朗读声音（名字+品质），设置里显示。
+    var narrationVoiceDescription: String {
+        ChineseNarrator.voiceDescription
+    }
+
+    /// 试听朗读声音：开关关着也能点，读一句示例确认好不好听。
+    func previewNarration() {
+        activateAudioSession()
+        narrator.preview(rate: effectiveNarrationRate)
     }
 
     // MARK: - 启停
