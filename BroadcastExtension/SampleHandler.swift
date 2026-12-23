@@ -1,16 +1,22 @@
 import AVFoundation
+import CoreGraphics
 import CoreMedia
+import ImageIO
 import ReplayKit
+import VideoToolbox
 
 /// Broadcast Upload Extension 入口。
 ///
-/// 职责只有一件：把系统声音（.audioApp，也就是 TikTok 直播的声音）
-/// 转成 16kHz 单声道 Int16，写进 App Group 共享环形缓冲。
+/// 职责两件，都是轻活：
+/// 1. 把系统声音（.audioApp，也就是 TikTok 直播的声音）转成
+///    16kHz 单声道 Int16，写进 App Group 共享环形缓冲（主线）；
+/// 2. 每秒抽一帧屏幕画面，降分辨率压缩成 JPEG 写进共享容器，
+///    主 App 读去 OCR 翻评论/标题（副线，失败不影响声音）。
 ///
-/// 为什么不在这里做识别和翻译：Broadcast 扩展内存上限约 50MB，
-/// Speech 识别模型一加载就可能被系统杀掉。识别+翻译放在主 App，
-/// 主 App 靠画中画字幕窗保持运行。画面帧和麦克风帧直接丢弃，
-/// 既省内存，也不会录到小谢自己的声音。
+/// 为什么不在这里做识别/翻译/OCR：Broadcast 扩展内存上限约 50MB，
+/// 模型一加载就可能被系统杀掉。重活全放主 App，主 App 靠画中画
+/// 字幕窗保持运行。麦克风帧直接丢弃，不录小谢自己的声音；
+/// 画面帧只在本机识别，下一帧覆盖，不存档、不上传。
 final class SampleHandler: RPBroadcastSampleHandler {
 
     private var ring: AudioRingBuffer?
@@ -23,6 +29,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         interleaved: true
     )
     private var lastLevelWrite = Date.distantPast
+    /// 上次抽帧时间：画面每秒最多抽 1 帧，评论够跟、扩展不撑爆。
+    private var lastFrameCapture = Date.distantPast
     /// 独立心跳定时器：主播不说话、没有音频帧时也要证明扩展还活着。
     /// 原来心跳只挂在音频帧上，静音久了主 App 会误判扩展死了。
     private var heartbeatTimer: DispatchSourceTimer?
@@ -80,7 +88,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
                                       with sampleBufferType: RPSampleBufferType) {
-        // 只要 App 声音（TikTok 直播声）。画面和麦克风一律丢。
+        // 画面帧：每秒抽 1 帧给主 App OCR 翻评论（副线，失败不影响声音）。
+        if sampleBufferType == .video {
+            captureScreenFrameIfNeeded(sampleBuffer)
+            return
+        }
+        // 只要 App 声音（TikTok 直播声）。麦克风一律丢，不录小谢的声音。
         guard sampleBufferType == .audioApp else { return }
         guard let ring, let targetFormat else { return }
         guard let pcmBuffer = makePCMBuffer(from: sampleBuffer) else { return }
@@ -99,6 +112,79 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard count > 0 else { return }
         ring.write(UnsafeBufferPointer(start: channel, count: count))
         writeLevelIfNeeded(channel: channel, count: count)
+    }
+
+    // MARK: - 屏幕抽帧（副线：给主 App OCR 翻评论/标题）
+
+    /// 每秒抽 1 帧：降到宽 900 压缩 JPEG，原子写共享容器 + 时间戳。
+    /// 扩展里不做 OCR、不加载模型，处理完立刻释放，守约 50MB 上限；
+    /// 任何一步失败直接放弃这一帧，绝不影响音频主线。
+    /// 屏幕文字开关关掉时不抽帧省电（默认开，没设置过按开）。
+    private func captureScreenFrameIfNeeded(_ sampleBuffer: CMSampleBuffer) {
+        let now = Date()
+        guard now.timeIntervalSince(lastFrameCapture) >= 1 else { return }
+        lastFrameCapture = now
+        SharedConfig.sharedDefaults?.synchronize()
+        guard SharedConfig.screenTextEnabled,
+              let url = SharedConfig.screenFrameURL,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        else { return }
+
+        autoreleasepool {
+            var cgImage: CGImage?
+            let status = VTCreateCGImageFromCVPixelBuffer(
+                pixelBuffer, options: nil, imageOut: &cgImage
+            )
+            guard status == noErr, let cgImage else { return }
+            let scaled = Self.scaledImage(cgImage, maxWidth: 900) ?? cgImage
+            guard let jpeg = Self.jpegData(from: scaled, quality: 0.65) else { return }
+            // 原子写：主 App 读到的永远是完整一帧，不会读到写一半的。
+            do {
+                try jpeg.write(to: url, options: [.atomic])
+            } catch {
+                return
+            }
+            let defaults = SharedConfig.sharedDefaults
+            defaults?.set(now.timeIntervalSince1970,
+                          forKey: SharedConfig.screenFrameAtKey)
+            defaults?.synchronize()
+        }
+    }
+
+    /// 等比缩到 maxWidth 宽（评论小字要看得清，又不能太大撑扩展内存）。
+    private static func scaledImage(_ image: CGImage, maxWidth: Int) -> CGImage? {
+        guard image.width > maxWidth, image.width > 0, image.height > 0 else {
+            return image
+        }
+        let scale = Double(maxWidth) / Double(image.width)
+        let width = maxWidth
+        let height = max(1, Int(Double(image.height) * scale))
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    private static func jpegData(from image: CGImage, quality: Double) -> Data? {
+        guard let data = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(
+                data, "public.jpeg" as CFString, 1, nil
+              ) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
     }
 
     // MARK: - CMSampleBuffer -> AVAudioPCMBuffer
