@@ -147,12 +147,22 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     @Published private(set) var isCustomWindowSize: Bool
     /// 同步预设数值到滑杆时抑制自定义切换。
     private var suppressCustomSwitch = false
+    /// 防重入：customWindowSizeChanged 里钳制宽高会给
+    /// windowWidth/windowHeight 赋值，赋值又触发各自 didSet
+    /// 再进本函数，宽高互相触发无限递归爆栈闪退
+    /// （2.4 真机拖滑杆闪退根因）。重入时直接返回。
+    private var isHandlingCustomSizeChange = false
 
     /// 目标帧尺寸（滑杆/预设当前指向的尺寸，预览按它显示比例）。
     var targetFrameSize: CGSize {
-        isCustomWindowSize
-            ? CGSize(width: windowWidth, height: windowHeight)
-            : windowSize.frameSize
+        guard isCustomWindowSize else { return windowSize.frameSize }
+        // 钳制+取整+防非有限值，帧尺寸永远合法整数。
+        let width = windowWidth.isFinite ? windowWidth : 720
+        let height = windowHeight.isFinite ? windowHeight : 432
+        return CGSize(
+            width: min(max(width.rounded(), 480), 900),
+            height: min(max(height.rounded(), 240), 900)
+        )
     }
     /// 源窗预览尺寸：和目标帧同比例，装进 180x160 框内。
     var sourceViewSize: CGSize {
@@ -187,13 +197,20 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     }
 
     private func customWindowSizeChanged() {
-        guard !suppressCustomSwitch else { return }
-        windowWidth = min(max(windowWidth, 480), 900)
-        windowHeight = min(max(windowHeight, 240), 900)
-        isCustomWindowSize = true
+        guard !suppressCustomSwitch, !isHandlingCustomSizeChange else { return }
+        isHandlingCustomSizeChange = true
+        defer { isHandlingCustomSizeChange = false }
+        // 钳制+取整；只在数值真变了才赋值，避免无谓触发 didSet。
+        // 拖滑杆时这里只更新数值/预览/持久化，真正换帧尺寸
+        // 等停手防抖后 applyWindowSize，拖动过程绝不重建缓冲池。
+        let clampedWidth = min(max(windowWidth.rounded(), 480), 900)
+        let clampedHeight = min(max(windowHeight.rounded(), 240), 900)
+        if windowWidth != clampedWidth { windowWidth = clampedWidth }
+        if windowHeight != clampedHeight { windowHeight = clampedHeight }
+        if !isCustomWindowSize { isCustomWindowSize = true }
         UserDefaults.standard.set(true, forKey: "settings.subtitleWindowCustom")
-        UserDefaults.standard.set(windowWidth, forKey: "settings.subtitleWindowWidth")
-        UserDefaults.standard.set(windowHeight, forKey: "settings.subtitleWindowHeight")
+        UserDefaults.standard.set(clampedWidth, forKey: "settings.subtitleWindowWidth")
+        UserDefaults.standard.set(clampedHeight, forKey: "settings.subtitleWindowHeight")
         scheduleCustomWindowApply()
     }
 
@@ -481,7 +498,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     /// 立刻跟随，重启最稳）。重启走正常 start 链路，
     /// 停止翻译会取消这个任务，不会关了又自己飘出来。
     private func applyWindowSize() {
-        appliedFrameSize = targetFrameSize
+        let target = targetFrameSize
+        // 尺寸不合法就保持旧尺寸，绝不带着坏尺寸重建缓冲池。
+        guard target.width >= 480, target.width <= 900,
+              target.height >= 240, target.height <= 900 else { return }
+        appliedFrameSize = target
         makePixelBufferPool()
         enqueueFrame(force: true)
         guard isActive,
@@ -811,6 +832,9 @@ enum SubtitleRenderer {
         size: CGSize,
         pool: CVPixelBufferPool?
     ) -> CVPixelBuffer? {
+        // 尺寸守卫：非有限/太小直接放弃这一帧，不崩。
+        guard size.width.isFinite, size.height.isFinite,
+              size.width >= 320, size.height >= 180 else { return nil }
         // 优先从池里取 IOSurface 缓冲；池不可用时直创同属性缓冲。
         var pixelBuffer: CVPixelBuffer?
         if let pool {
@@ -834,6 +858,11 @@ enum SubtitleRenderer {
             guard status == kCVReturnSuccess else { return nil }
         }
         guard let pixelBuffer else { return nil }
+        // 缓冲实际尺寸和目标帧尺寸对不上（池还是旧尺寸）就放弃
+        // 这一帧，等新池建好心跳帧补上，避免按错尺寸写内存。
+        guard CVPixelBufferGetWidth(pixelBuffer) == Int(size.width),
+              CVPixelBufferGetHeight(pixelBuffer) == Int(size.height)
+        else { return nil }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
@@ -912,8 +941,11 @@ enum SubtitleRenderer {
                 ? min(88, max(58, size.height * 0.30))
                 : min(max(144 * layoutScale, 110), 210))
             : 0
-        let translatedHeight = size.height - translatedY - commentAreaHeight
-            - (hasScreen ? 12 : 16) * layoutScale
+        let translatedHeight = max(
+            40,
+            size.height - translatedY - commentAreaHeight
+                - (hasScreen ? 12 : 16) * layoutScale
+        )
 
         // 原文：小字灰色居中，在中文上面（双语开关关掉时 original 传空），
         // 最多 2 行，长了缩字号/显示尾部，不截断。
@@ -1047,6 +1079,11 @@ enum SubtitleRenderer {
         maxHeight: CGFloat,
         lineSpacing: CGFloat
     ) -> (text: String, size: CGFloat, height: CGFloat) {
+        // 参数守卫：宽高/字号不合法时返回空，不进死循环。
+        guard width > 0, maxHeight > 0, maxLines > 0,
+              baseSize > 0, minSize > 0 else {
+            return ("", max(minSize, 1), 0)
+        }
         func measure(_ value: String, size: CGFloat) -> CGFloat {
             let style = NSMutableParagraphStyle()
             style.lineSpacing = lineSpacing
