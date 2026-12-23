@@ -392,6 +392,8 @@ final class ScreenTextEngine: ObservableObject {
         var hasKana = false
         var hasHangul = false
         var hasThai = false
+        var hasArabicScript = false
+        var hasCyrillic = false
         var scriptCode: String?
         for scalar in text.unicodeScalars {
             switch scalar.value {
@@ -401,9 +403,15 @@ final class ScreenTextEngine: ObservableObject {
             case 0x0E80...0x0EFF: scriptCode = scriptCode ?? "lo"
             case 0x1000...0x109F: scriptCode = scriptCode ?? "my"
             case 0x1780...0x17FF: scriptCode = scriptCode ?? "km"
-            case 0x0600...0x06FF: scriptCode = scriptCode ?? "ar"
+            case 0x0370...0x03FF: scriptCode = scriptCode ?? "el"
+            case 0x0590...0x05FF: scriptCode = scriptCode ?? "he"
+            case 0x0980...0x09FF: scriptCode = scriptCode ?? "bn"
+            case 0x0B80...0x0BFF: scriptCode = scriptCode ?? "ta"
+            // 阿拉伯字母可能是阿拉伯/波斯/乌尔都，西里尔字母
+            // 可能是俄/乌克兰，交给 NaturalLanguage 细分。
+            case 0x0600...0x06FF: hasArabicScript = true
             case 0x0900...0x097F: scriptCode = scriptCode ?? "hi"
-            case 0x0400...0x04FF: scriptCode = scriptCode ?? "ru"
+            case 0x0400...0x04FF: hasCyrillic = true
             default: continue
             }
         }
@@ -414,6 +422,28 @@ final class ScreenTextEngine: ObservableObject {
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
         if recognizer.dominantLanguage?.rawValue == "tl" { return "fil" }
+        // 新增语言用 rawValue 判定，避免枚举成员名差异。
+        switch recognizer.dominantLanguage?.rawValue {
+        case "it": return "it"
+        case "nl": return "nl"
+        case "tr": return "tr"
+        case "pl": return "pl"
+        case "uk": return "uk"
+        case "sv": return "sv"
+        case "nb", "no": return "nb"
+        case "da": return "da"
+        case "fi": return "fi"
+        case "cs": return "cs"
+        case "el": return "el"
+        case "he": return "he"
+        case "fa": return "fa"
+        case "ur": return "ur"
+        case "bn": return "bn"
+        case "ta": return "ta"
+        default: break
+        }
+        if hasArabicScript { return "ar" }
+        if hasCyrillic { return "ru" }
         switch recognizer.dominantLanguage {
         case .english: return "en"
         case .spanish: return "es"

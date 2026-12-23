@@ -331,12 +331,10 @@ struct ContentView: View {
 
     // MARK: - 设置第二层：自动识别语言（默认开；手动只是兜底）
 
+    // 固定顺序：英文第一，常用语言在前。不按最近使用重排，
+    // 免得按钮位置每次都变、找不到英文。
     private var orderedLanguages: [SourceLanguage] {
-        let recent = recentLanguageIDs.compactMap { id in
-            SourceLanguage.all.first(where: { $0.id == id })
-        }
-        let rest = SourceLanguage.all.filter { !recentLanguageIDs.contains($0.id) }
-        return recent + rest
+        SourceLanguage.all
     }
 
     private var step1Language: some View {
@@ -357,7 +355,7 @@ struct ContentView: View {
                         Text(engine.detectedLanguageText)
                             .font(.system(size: 13))
                             .foregroundStyle(Theme.textSecondary)
-                        Text("主播说英/日/韩/西/泰/越/法/德，自己听、自己切、翻成中文")
+                        Text("支持英/日/韩/泰/越/印尼/马来等33种语言，自己听、自己切、翻成中文")
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.textTertiary)
                     }

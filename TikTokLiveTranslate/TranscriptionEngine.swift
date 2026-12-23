@@ -762,11 +762,11 @@ final class TranscriptionEngine: ObservableObject {
             // 这一梯队语言苹果识别全不支持（recognizer 建不出或不可用）：
             // 自动模式直接换下一梯队，不卡死、不刷屏报错。
             if isProbing {
-                if probeTier < 2 {
+                if probeTier < SourceLanguage.probeTierCount - 1 {
                     probeTier += 1
                     restartRecognition()
                 } else {
-                    // 三梯队全不支持（极少见）：回退英文锁定出字，
+                    // 各梯队全不支持（极少见）：回退英文锁定出字，
                     // 15 秒无字会自动重探，不会一直错下去。
                     lockLanguage(.fallback, provisionalText: "")
                 }
@@ -869,6 +869,26 @@ final class TranscriptionEngine: ObservableObject {
             return ["TikTok", "សួស្តី", "អរគុណ"]
         case "lo-LA":
             return ["TikTok", "ສະບາຍດີ", "ຂອບໃຈ"]
+        case "it-IT":
+            return ["TikTok", "in diretta", "seguitemi", "grazie a tutti",
+                    "benvenuti", "regalo", "rosa", "commentate", "condividete",
+                    "mi piace", "andiamo", "buonasera", "battaglia"]
+        case "nl-NL":
+            return ["TikTok", "live", "volg mij", "bedankt iedereen",
+                    "welkom", "cadeau", "roos", "reageer", "deel",
+                    "leuk", "kom op", "goedenavond", "battle"]
+        case "tr-TR":
+            return ["TikTok", "canlı yayın", "beni takip edin",
+                    "herkese teşekkürler", "hoş geldiniz", "hediye", "gül",
+                    "yorum yapın", "paylaşın", "beğen", "hadi", "iyi akşamlar"]
+        case "pl-PL":
+            return ["TikTok", "na żywo", "obserwuj mnie", "dziękuję wszystkim",
+                    "witajcie", "prezent", "róża", "komentujcie", "udostępnijcie",
+                    "lubię to", "chodźmy", "dobry wieczór"]
+        case "uk-UA":
+            return ["TikTok", "прямий ефір", "підписуйтесь", "дякую всім",
+                    "ласкаво просимо", "подарунок", "троянда", "коментуйте",
+                    "діліться", "лайк", "давайте", "добрий вечір"]
         default:
             return ["TikTok"]
         }
@@ -963,15 +983,22 @@ final class TranscriptionEngine: ObservableObject {
 
         if best.score >= 8 {
             lockLanguage(best.language, provisionalText: best.bestText)
-        } else if probeTier < 2 {
+        } else if probeTier < SourceLanguage.probeTierCount - 1 {
             probeTier += 1
-            recognitionStateText = probeTier == 1
-                ? "自动探测中（换泰/越/印尼/马来）"
-                : "自动探测中（换菲/法/德/葡/俄/阿/印地/缅/高棉/老挝）"
+            switch probeTier {
+            case 1:
+                recognitionStateText = "自动探测中（换泰/越/印尼/马来）"
+            case 2:
+                recognitionStateText = "自动探测中（换法/德/葡/俄/阿/印地/缅/高棉/老挝）"
+            case 3:
+                recognitionStateText = "自动探测中（换意/荷/土/波兰/乌克兰/瑞典/挪威/丹麦）"
+            default:
+                recognitionStateText = "自动探测中（换芬兰/捷克/希腊/希伯来/波斯/乌尔都/孟加拉/泰米尔）"
+            }
             restartRecognition()
         } else if lastAudibleAt != nil,
                   Date().timeIntervalSince(lastAudibleAt ?? .distantPast) < probeSeconds {
-            // 三梯队都探不出但确实有声音：先按手动兜底语言锁定出字，
+            // 各梯队都探不出但确实有声音：先按手动兜底语言锁定出字，
             // 15 秒无字会自动重探，不会一直错下去。
             lockLanguage(sourceLanguage, provisionalText: "")
         } else {
@@ -1038,7 +1065,7 @@ final class TranscriptionEngine: ObservableObject {
                 recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
             }
             if lanes.allSatisfy({ $0.dead }) {
-                if error.code != 201, probeTier < 2 {
+                if error.code != 201, probeTier < SourceLanguage.probeTierCount - 1 {
                     // 这一梯队全废（多半语言不支持）：换下一梯队，
                     // 不在同一梯队连环重启刷屏。
                     probeTier += 1
