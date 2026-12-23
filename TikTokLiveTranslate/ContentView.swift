@@ -4,13 +4,15 @@ import Translation
 import UIKit
 
 /// 主界面：一眼会用，每个按键都有中文标注。
-/// ① 选主播语言 → ② 点蓝色大按钮开始共享（弹窗选「直播翻译」）
-/// → ③ 自动跳到 TikTok，字幕小窗飘在直播画面上。
+/// ① 自动识别语言（默认，不用选）→ ② 点蓝色大按钮开始共享
+/// （弹窗选「直播翻译」）→ ③ 自动跳到 TikTok，字幕小窗飘在画面上，
+/// 声音字幕 + 屏幕评论/标题翻译全自动。
 ///
 /// 说明：iOS 不允许把字幕注入 TikTok 内部，能做到最接近自动的是：
 /// 共享一确认连接，字幕窗自动飘出，并自动打开 TikTok。
 struct ContentView: View {
     @StateObject private var engine = TranscriptionEngine()
+    @StateObject private var screenEngine = ScreenTextEngine()
     @StateObject private var pip = SubtitlePictureInPicture()
     @State private var selectedLanguageID: String =
         SharedConfig.sharedDefaults?.string(forKey: SharedConfig.sourceLanguageKey)
@@ -25,6 +27,12 @@ struct ContentView: View {
     @State private var copiedHint = ""
     /// 点开始共享后自动打开 TikTok，默认开。
     @AppStorage("settings.autoOpenTikTok") private var autoOpenTikTok = true
+    /// 自动识别主播语言，默认开（全自动不用手动选）。
+    @AppStorage("settings.autoLanguage") private var autoLanguage = true
+    /// 屏幕文字翻译（评论/标题），默认开。
+    @AppStorage("settings.screenText") private var screenTextEnabled = true
+    /// 手动选语言兜底区是否展开（第二层，一般不用）。
+    @State private var showManualLanguages = false
 
     var body: some View {
         NavigationStack {
@@ -70,10 +78,29 @@ struct ContentView: View {
         }
         .onAppear {
             engine.sourceLanguage = SourceLanguage.by(id: selectedLanguageID)
-            pip.languageLabel = "\(SourceLanguage.by(id: selectedLanguageID).displayName)→中文"
+            engine.setAutoMode(autoLanguage)
+            updateLanguageLabel()
             prepareLanguagePack()
             engine.start()
+            screenEngine.setEnabled(screenTextEnabled)
+            screenEngine.start()
             pip.update(original: "", translated: "正在听…")
+        }
+        .onChange(of: autoLanguage) { _, auto in
+            engine.setAutoMode(auto)
+            updateLanguageLabel()
+            prepareLanguagePack()
+        }
+        .onChange(of: screenTextEnabled) { _, enabled in
+            screenEngine.setEnabled(enabled)
+            if !enabled { pip.updateScreen(lines: []) }
+        }
+        .onChange(of: engine.activeLanguage) { _, _ in
+            updateLanguageLabel()
+            prepareLanguagePack()
+        }
+        .onChange(of: screenEngine.lines) { _, lines in
+            pip.updateScreen(lines: lines)
         }
         // 首次使用时触发系统下载语言包，并把状态显示出来，不吞错误。
         .translationTask(translationConfig) { session in
@@ -117,17 +144,17 @@ struct ContentView: View {
             return "语音识别没权限，去设置打开"
         }
         if !engine.isRunning {
-            return "还没开始，先选语言再开始共享"
+            return "还没开始，点蓝色大按钮开始共享"
         }
         if engine.isBroadcastRunning {
             return engine.originalText.isEmpty
-                ? "正在听，去直播间说话出字"
+                ? "正在听，自动识别语言中"
                 : "翻译中，窗飘在 TikTok 上"
         }
         if broadcastWasRunning {
             return "共享停了，点开始重新来"
         }
-        return "还没开始，先选语言再开始共享"
+        return "还没开始，点蓝色大按钮开始共享"
     }
 
     private var statusColor: Color {
@@ -183,7 +210,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - 第 1 步：选语言（大按钮网格，常用排前）
+    // MARK: - 第 1 步：自动识别语言（默认，最大最亮；手动只是兜底）
 
     private var orderedLanguages: [SourceLanguage] {
         let recent = recentLanguageIDs.compactMap { id in
@@ -195,35 +222,77 @@ struct ContentView: View {
 
     private var step1Language: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("① 选主播语言")
+            Text("① 自动识别语言（默认）")
                 .font(.headline)
-            Text("主播说什么选什么，选中的会变亮")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
-                spacing: 10
-            ) {
-                ForEach(orderedLanguages) { language in
-                    Button {
-                        selectLanguage(language)
-                    } label: {
-                        Text(language.displayName)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(
-                                selectedLanguageID == language.id
-                                    ? Color.blue
-                                    : Color.secondary.opacity(0.15)
-                            )
-                            .foregroundStyle(
-                                selectedLanguageID == language.id ? Color.white : Color.primary
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
+            Button {
+                autoLanguage = true
+                showManualLanguages = false
+            } label: {
+                VStack(spacing: 4) {
+                    Text(autoLanguage ? "自动识别 ✓ 不用选语言" : "点这里恢复自动识别")
+                        .font(.title3.bold())
+                    Text(engine.detectedLanguageText)
+                        .font(.subheadline)
+                        .opacity(0.9)
+                    Text("主播说英/日/韩/西/泰/越/法/德，自己听、自己切、翻成中文")
+                        .font(.footnote)
+                        .opacity(0.85)
+                        .multilineTextAlignment(.center)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(autoLanguage ? Color.blue : Color.secondary.opacity(0.15))
+                .foregroundStyle(autoLanguage ? Color.white : Color.primary)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+
+            // 手动选语言只作兜底，收在第二层，一般不用打开。
+            Button {
+                showManualLanguages.toggle()
+            } label: {
+                HStack {
+                    Text(autoLanguage
+                         ? "手动选语言（兜底，一般不用）"
+                         : "手动：\(SourceLanguage.by(id: selectedLanguageID).displayName)（点开可换）")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Image(systemName: showManualLanguages ? "chevron.up" : "chevron.down")
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+
+            if showManualLanguages {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
+                    spacing: 10
+                ) {
+                    ForEach(orderedLanguages) { language in
+                        Button {
+                            selectLanguage(language)
+                        } label: {
+                            Text(language.displayName)
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    !autoLanguage && selectedLanguageID == language.id
+                                        ? Color.blue
+                                        : Color.secondary.opacity(0.15)
+                                )
+                                .foregroundStyle(
+                                    !autoLanguage && selectedLanguageID == language.id
+                                        ? Color.white : Color.primary
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text("手动选了就不再自动切；想恢复自动，点上面蓝色大按钮。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding()
@@ -237,10 +306,21 @@ struct ContentView: View {
         recentLanguageIDs.insert(language.id, at: 0)
         UserDefaults.standard.set(recentLanguageIDs, forKey: "settings.recentLanguages")
         engine.sourceLanguage = language
-        pip.languageLabel = "\(language.displayName)→中文"
+        autoLanguage = false
+        updateLanguageLabel()
         prepareLanguagePack()
         if !engine.isRunning {
             engine.start()
+        }
+    }
+
+    private func updateLanguageLabel() {
+        if autoLanguage {
+            pip.languageLabel = engine.detectedLanguageText.contains("已锁定")
+                ? "\(engine.activeLanguage.displayName)→中文"
+                : "自动→中文"
+        } else {
+            pip.languageLabel = "\(SourceLanguage.by(id: selectedLanguageID).displayName)→中文"
         }
     }
 
@@ -285,11 +365,11 @@ struct ContentView: View {
     private var step3TikTok: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("③ 去 TikTok 看直播")
+                Text("③ 去 TikTok 看直播/视频")
                     .font(.headline)
                 Text(autoOpenTikTok
-                     ? "共享开始后自动跳过去，字幕小窗自动飘在直播画面上，能拖动"
-                     : "切到 TikTok 进直播间，字幕小窗飘在直播画面上，能拖动")
+                     ? "共享开始后自动跳过去，字幕小窗飘在画面上：声音字幕在上，评论翻译在下，能拖动"
+                     : "切到 TikTok 进直播间或看视频，字幕小窗飘在画面上，能拖动")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -366,9 +446,27 @@ struct ContentView: View {
                             .multilineTextAlignment(.center)
                             .shadow(radius: 4)
                     }
+                    if !screenEngine.lines.isEmpty {
+                        Divider().background(Color.white.opacity(0.3))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("屏幕（评论/标题）")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color(red: 0.45, green: 0.8, blue: 1))
+                            ForEach(Array(screenEngine.lines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 .padding()
             }
+            Text(screenEngine.statusText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -413,6 +511,7 @@ struct ContentView: View {
             } else {
                 Button {
                     engine.start()
+                    screenEngine.start()
                     pip.update(original: "", translated: "正在听…")
                 } label: {
                     Text("重新开始翻译")
@@ -427,6 +526,7 @@ struct ContentView: View {
 
     private func stopAll() {
         engine.stop()
+        screenEngine.stop()
         pip.stop()
     }
 
@@ -460,6 +560,15 @@ struct ContentView: View {
                     Text("自动打开 TikTok")
                         .font(.headline)
                     Text("点开始共享后，字幕窗飘出并自动跳到 TikTok")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: $screenTextEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("屏幕文字翻译（默认开）")
+                        .font(.headline)
+                    Text("自动读评论、标题、画面上的字翻成中文，显示在字幕窗下区。画面只在这台手机里识别，不存、不上传。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -516,6 +625,21 @@ struct ContentView: View {
                 title: "共享通道（App Group）",
                 ok: SharedConfig.sharedContainerURL != nil,
                 hint: SharedConfig.diagnosticText
+            ),
+            CheckItem(
+                title: "自动识别语言",
+                ok: autoLanguage,
+                hint: autoLanguage
+                    ? engine.detectedLanguageText
+                    : "现在是手动模式，点①蓝色大按钮恢复自动"
+            ),
+            CheckItem(
+                title: "屏幕文字翻译（评论/标题）",
+                ok: screenTextEnabled
+                    && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty),
+                hint: screenTextEnabled
+                    ? screenEngine.statusText
+                    : "已关闭，在下面设置里打开（默认开）"
             ),
         ]
     }
@@ -617,7 +741,10 @@ struct ContentView: View {
             Text("\(engine.languagePackText) · \(SharedConfig.diagnosticText)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("戴耳机也能用，不用开外放。本软件只听直播声音，不录你说话。字幕会比主播晚几秒，正常。")
+            Text("\(engine.detectedLanguageText) · \(screenEngine.statusText)（最近识别 \(screenEngine.lastLineCount) 行）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("戴耳机也能用，不用开外放。只听直播/视频声音，不录你说话；屏幕画面只在本机识别，不存不上传。字幕目标说完约1~2秒出中文，要先听到词才能识别，不是零延迟。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -625,7 +752,10 @@ struct ContentView: View {
     }
 
     private func prepareLanguagePack() {
-        let language = SourceLanguage.by(id: selectedLanguageID)
+        // 自动模式准备当前锁定/暂定语言的包，手动模式准备手动语言的包。
+        let language = autoLanguage
+            ? engine.activeLanguage
+            : SourceLanguage.by(id: selectedLanguageID)
         translationConfig = TranslationSession.Configuration(
             source: Locale.Language(identifier: language.translationCode),
             target: Locale.Language(identifier: "zh-Hans")

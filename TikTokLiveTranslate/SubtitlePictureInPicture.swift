@@ -53,8 +53,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             enqueueFrame()
         }
     }
-    /// 字幕窗角落显示的语言标签，如「英文→中文」。
-    var languageLabel: String = "英文→中文" {
+    /// 字幕窗角落显示的语言标签，如「自动→中文」「已锁定英文→中文」。
+    var languageLabel: String = "自动→中文" {
         didSet {
             cachedFrameKey = nil
             enqueueFrame()
@@ -66,6 +66,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var heartbeatTimer: Timer?
     private var currentOriginal = ""
     private var currentTranslated = "正在听…"
+    /// 屏幕文字翻译（评论/标题），最新在前最多 3 条，显示在下区小字。
+    private var currentScreenLines: [String] = []
     private var startRetryCount = 0
     /// 是否有一次启动请求还没成功（失败后靠它继续重试，
     /// 不再靠 stateText 前缀判断——delegate 失败回调会覆盖 stateText）。
@@ -265,6 +267,14 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         enqueueFrame()
     }
 
+    /// 屏幕文字翻译更新（评论/标题），显示在字幕窗下区小字。
+    func updateScreen(lines: [String]) {
+        let trimmed = Array(lines.prefix(3))
+        guard trimmed != currentScreenLines else { return }
+        currentScreenLines = trimmed
+        enqueueFrame()
+    }
+
     /// 每秒补一帧，防止系统觉得“视频停了”把画中画收掉。
     /// 文本没变时复用缓存帧，只换时间戳，不重复渲染省电。
     private func startHeartbeat() {
@@ -277,13 +287,13 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     }
 
     private func enqueueFrame() {
-        let key = [
+        let key = ([
             currentOriginal,
             currentTranslated,
             fontSize.rawValue,
             bilingual ? "双语" : "纯中文",
             languageLabel,
-        ].joined(separator: "|")
+        ] + currentScreenLines).joined(separator: "|")
         let pixelBuffer: CVPixelBuffer
         if key == cachedFrameKey, let cachedPixelBuffer {
             pixelBuffer = cachedPixelBuffer
@@ -291,6 +301,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             guard let rendered = SubtitleRenderer.render(
                 original: bilingual ? currentOriginal : "",
                 translated: currentTranslated,
+                screenLines: currentScreenLines,
                 languageLabel: languageLabel,
                 fontSize: fontSize,
                 size: frameSize
@@ -420,11 +431,13 @@ extension SubtitlePictureInPicture: AVPictureInPictureSampleBufferPlaybackDelega
     }
 }
 
-/// 把字幕画成一帧图片：深色底、左上语言标签、大号中文、下面小字原文。
+/// 把字幕画成一帧图片：深色底、左上语言标签、上区大号声音中文、
+/// 原文小字、下区「屏幕」评论/标题翻译小字（没有时不占地方）。
 enum SubtitleRenderer {
     static func render(
         original: String,
         translated: String,
+        screenLines: [String],
         languageLabel: String,
         fontSize: SubtitleFontSize,
         size: CGSize
@@ -481,7 +494,11 @@ enum SubtitleRenderer {
             withAttributes: labelAttrs
         )
 
-        // 中文译文：大字，最多 3 行。
+        let hasScreen = !screenLines.isEmpty
+        // 有屏幕文字时上区压缩，给下区留约 100 高；没有时和原来一样。
+        let translatedHeight: CGFloat = hasScreen ? 118 : 190
+
+        // 中文译文：大字，最多 3 行（有屏幕区时最多 2 行）。
         let translatedStyle = NSMutableParagraphStyle()
         translatedStyle.alignment = .center
         translatedStyle.lineBreakMode = .byTruncatingTail
@@ -490,7 +507,9 @@ enum SubtitleRenderer {
             .foregroundColor: UIColor.white,
             .paragraphStyle: translatedStyle,
         ]
-        let translatedRect = CGRect(x: padding, y: 56, width: textWidth, height: 190)
+        let translatedRect = CGRect(
+            x: padding, y: 52, width: textWidth, height: translatedHeight
+        )
         (translated as NSString).draw(
             with: translatedRect,
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
@@ -498,21 +517,65 @@ enum SubtitleRenderer {
             context: nil
         )
 
-        // 原文：小字灰色，最多 2 行（双语开关关掉时 original 传空）。
+        // 原文：小字灰色（双语开关关掉时 original 传空）。
         if !original.isEmpty {
             let originalStyle = NSMutableParagraphStyle()
             originalStyle.alignment = .center
             originalStyle.lineBreakMode = .byTruncatingTail
             let originalAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 26),
+                .font: UIFont.systemFont(ofSize: hasScreen ? 23 : 26),
                 .foregroundColor: UIColor(white: 0.75, alpha: 1),
                 .paragraphStyle: originalStyle,
             ]
-            let originalRect = CGRect(x: padding, y: 262, width: textWidth, height: 76)
+            let originalRect = CGRect(
+                x: padding,
+                y: hasScreen ? 176 : 262,
+                width: textWidth,
+                height: hasScreen ? 56 : 76
+            )
             (original as NSString).draw(
                 with: originalRect,
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                 attributes: originalAttrs,
+                context: nil
+            )
+        }
+
+        // 下区：屏幕文字翻译（评论/标题），小字左对齐，带「屏幕」标记，
+        // 和声音字幕分开不混。最新在最上面，最多 3 条。
+        if hasScreen {
+            let dividerY: CGFloat = 240
+            UIColor(white: 1, alpha: 0.22).setFill()
+            UIBezierPath(
+                rect: CGRect(x: padding, y: dividerY, width: textWidth, height: 1.5)
+            ).fill()
+            let tagAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.45, green: 0.8, blue: 1, alpha: 1),
+            ]
+            ("屏幕" as NSString).draw(
+                at: CGPoint(x: padding, y: dividerY + 8),
+                withAttributes: tagAttrs
+            )
+            let screenStyle = NSMutableParagraphStyle()
+            screenStyle.alignment = .left
+            screenStyle.lineBreakMode = .byTruncatingTail
+            let screenAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24),
+                .foregroundColor: UIColor(white: 0.92, alpha: 1),
+                .paragraphStyle: screenStyle,
+            ]
+            let screenText = screenLines.prefix(3).joined(separator: "\n")
+            let screenRect = CGRect(
+                x: padding + 58,
+                y: dividerY + 6,
+                width: textWidth - 58,
+                height: size.height - dividerY - 14
+            )
+            (screenText as NSString).draw(
+                with: screenRect,
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: screenAttrs,
                 context: nil
             )
         }

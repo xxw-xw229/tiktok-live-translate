@@ -12,8 +12,31 @@ struct SubtitleEntry: Identifiable, Equatable {
     let date: Date
 }
 
-/// 主 App 的发动机：从共享环形缓冲读扩展转发的 TikTok 直播声音，
+/// 一路识别通道：自动探测时多路并行喂同一份音频，
+/// 锁定后只留一路。手动模式从头到尾只有一路。
+@MainActor
+private final class RecognitionLane {
+    let language: SourceLanguage
+    var recognizer: SFSpeechRecognizer?
+    var request: SFSpeechAudioBufferRecognitionRequest?
+    var task: SFSpeechRecognitionTask?
+    /// 这路目前识别出的最好文本和评分，探测比大小用。
+    var bestText = ""
+    var score = 0.0
+    var dead = false
+
+    init(language: SourceLanguage) {
+        self.language = language
+    }
+}
+
+/// 主 App 的发动机：从共享环形缓冲读扩展转发的直播/视频声音，
 /// 用 Speech 识别成原文，用 Translation 框架翻成简体中文。
+///
+/// 2.0 全自动：默认自动识别主播语言——先英/日/韩/西四路并行探测
+/// 5~8 秒，比出字量和置信度，赢家锁定单路跑；探不出再探泰/越/法/德；
+/// 锁定后 15 秒听不到字（但有声音）自动重探，防主播换语言。
+/// 手动选语言只作兜底。探测期间最领先那路的半句就先上字幕，不等锁定。
 ///
 /// 主 App 切到后台后靠两样东西保持运行：
 /// 1. 画中画字幕窗开着（PictureInPictureController）；
@@ -31,6 +54,10 @@ final class TranscriptionEngine: ObservableObject {
     @Published private(set) var audioLevel: Double = 0
     /// 识别状态一句话：未启动/识别中/出错重启中/语言不可用。
     @Published private(set) var recognitionStateText: String = "识别未启动"
+    /// 自动识别状态：自动识别中…/已锁定：英文→中文/手动：英文→中文。
+    @Published private(set) var detectedLanguageText: String = "自动识别中…"
+    /// 当前生效语言（锁定或手动），界面更新字幕窗标签和语言包用。
+    @Published private(set) var activeLanguage: SourceLanguage = .fallback
     /// 扩展心跳诊断：已连接（x 秒前）/未连接。
     @Published private(set) var heartbeatText: String = "共享未连接"
     /// 最近几句字幕，新的在最上面，最多留 20 句。
@@ -38,30 +65,46 @@ final class TranscriptionEngine: ObservableObject {
     /// 语言包状态，ContentView 的 translationTask 回填。
     @Published var languagePackText: String = "语言包未检查"
     @Published private(set) var isRunning = false
+    /// 是否自动识别语言，默认开（全自动不用手动）。
+    @Published private(set) var isAutoMode: Bool =
+        UserDefaults.standard.object(forKey: "settings.autoLanguage") as? Bool ?? true
 
+    /// 手动兜底语言：自动探不出时回退到它，手动模式直接用它。
     var sourceLanguage: SourceLanguage = .fallback {
         didSet {
             SharedConfig.sharedDefaults?.set(sourceLanguage.id, forKey: SharedConfig.sourceLanguageKey)
-            // 只有真的换了语言才重置本机识别尝试。界面 onAppear 每次都会
-            // 赋同一个值，原来无条件重置会把已确认的回退又切回本机强制。
             guard oldValue.id != sourceLanguage.id else { return }
-            if isRunning { restartRecognition() }
+            if !isAutoMode {
+                activeLanguage = sourceLanguage
+                detectedLanguageText = "手动：\(sourceLanguage.displayName)→中文"
+                if isRunning { restartRecognition() }
+            }
         }
     }
 
     private var ring: AudioRingBuffer?
     private var pumpTimer: Timer?
-    private var recognizer: SFSpeechRecognizer?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
+    /// 当前所有识别通道：探测时多路，锁定/手动时一路。
+    private var lanes: [RecognitionLane] = []
+    /// 自动模式已锁定的语言；nil 表示还在探测。
+    private var lockedLanguage: SourceLanguage?
+    /// 探测梯队：0 第一梯队（英日韩西），1 第二梯队（泰越法德）。
+    private var probeTier = 0
+    private var probeStartedAt = Date()
+    private var lockedAt = Date.distantPast
+    /// 锁定后最近一次出字时间，15 秒无字重探用。
+    private var lastRecognizedAt = Date()
+    /// 锁定后连续低置信定稿次数，疑似主播换语言时重探。
+    private var lowConfidenceFinals = 0
     private var recognitionStartedAt = Date()
     private var lastTranslatedSource = ""
     private var lastTranslateAt = Date.distantPast
     private var translateTask: Task<Void, Never>?
+    /// 翻译序号：旧翻译晚回来不能覆盖新字幕。
+    private var translateSequence = 0
     /// 1.2 起默认不强制本机识别：模型没下好时强制本机直接报错、
     /// 不回退云端，是 1.1「识别出错重启中」的最疑似根因。
-    /// 先让系统自己选（本机模型就绪走本机，否则走云端），先保证有字幕；
-    /// 验证通了以后再考虑恢复本机优先。
+    /// 先让系统自己选（本机模型就绪走本机，否则走云端），先保证有字幕。
     private var useOnDeviceRecognition = false
     private var lastRecognitionRestartAt = Date.distantPast
     /// 识别任务代次：重启后旧任务的取消/错误回调还会晚到，
@@ -80,6 +123,37 @@ final class TranscriptionEngine: ObservableObject {
     private let maxRecognitionSeconds: TimeInterval = 50
     /// 共享已连接但超过这么久没听到声音，就提示检查。
     private let noAudioWarnSeconds: TimeInterval = 15
+    /// 每梯队探测时长：到点比评分锁定或换下一梯队。
+    private let probeSeconds: TimeInterval = 7
+    /// 锁定后这么久没出字（但有声音）就自动重探。
+    private let relockSilenceSeconds: TimeInterval = 15
+    /// 中间结果翻译节流：半句就翻，目标说完 1~2 秒出中文。
+    /// 零延迟不可能（要先听到词才能识别），界面不承诺零延迟。
+    private let translateThrottleSeconds: TimeInterval = 0.3
+
+    // MARK: - 模式切换
+
+    /// 开/关自动识别。界面默认开；手动选语言时关。
+    func setAutoMode(_ auto: Bool) {
+        UserDefaults.standard.set(auto, forKey: "settings.autoLanguage")
+        guard auto != isAutoMode else {
+            if auto, lockedLanguage == nil {
+                detectedLanguageText = "自动识别中…"
+            }
+            return
+        }
+        isAutoMode = auto
+        if auto {
+            lockedLanguage = nil
+            probeTier = 0
+            detectedLanguageText = "自动识别中…"
+        } else {
+            lockedLanguage = nil
+            activeLanguage = sourceLanguage
+            detectedLanguageText = "手动：\(sourceLanguage.displayName)→中文"
+        }
+        if isRunning { restartRecognition() }
+    }
 
     // MARK: - 启停
 
@@ -144,12 +218,11 @@ final class TranscriptionEngine: ObservableObject {
         try? session.setActive(true)
     }
 
-    // MARK: - 音频泵：环形缓冲 -> 识别请求
+    // MARK: - 音频泵：环形缓冲 -> 识别通道（50ms 一泵，压延迟）
 
     private func startPump() {
         pumpTimer?.invalidate()
-        // 每 100ms 读一次新音频喂给识别器。
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.pumpOnce() }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -158,6 +231,8 @@ final class TranscriptionEngine: ObservableObject {
 
     private func pumpOnce() {
         refreshBroadcastState()
+        evaluateProbeIfNeeded()
+        checkRelockIfNeeded()
         guard let ring else { return }
         let samples = ring.readAvailable()
         if samples.isEmpty {
@@ -177,20 +252,27 @@ final class TranscriptionEngine: ObservableObject {
         }
         checkNoAudioWarning()
 
-        if recognitionRequest != nil,
+        // 单路（锁定/手动）跑满 50 秒主动重启防任务上限断句。
+        if lanes.count == 1,
            Date().timeIntervalSince(recognitionStartedAt) > maxRecognitionSeconds {
             restartRecognition()
         }
-        // 识别请求还没建好（重启间隙）时音频先攒着，不丢。
-        guard let request = recognitionRequest else {
+        // 识别通道还没建好（重启间隙）时音频先攒着，不丢。
+        let activeLanes = lanes.filter { $0.request != nil }
+        guard !activeLanes.isEmpty else {
             pendingSamples.append(contentsOf: samples)
             if pendingSamples.count > maxPendingSamples {
                 pendingSamples.removeFirst(pendingSamples.count - maxPendingSamples)
             }
             return
         }
-        guard let buffer = makePCMBuffer(from: samples) else { return }
-        request.append(buffer)
+        // 同一份音频喂给每一路（探测时多路并行比，锁定后只有一路）。
+        // 每路一个 buffer，避免同一 buffer 被多路 append 的不确定行为。
+        for lane in activeLanes {
+            if let buffer = makePCMBuffer(from: samples) {
+                lane.request?.append(buffer)
+            }
+        }
     }
 
     /// 采样电平：均方根 / 满量程，0~1。
@@ -266,8 +348,14 @@ final class TranscriptionEngine: ObservableObject {
                 lastAudibleAt = nil
                 warnedNoAudio = false
                 statusText = "共享已连接，正在听直播声音"
-                // 共享刚开始，环里可能有旧声音，跳到最新。
+                // 共享刚开始，环里可能有旧声音，跳到最新；自动模式重新探测。
                 ring?.skipToLatest()
+                if isAutoMode {
+                    lockedLanguage = nil
+                    probeTier = 0
+                    detectedLanguageText = "自动识别中…"
+                    if isRunning { restartRecognition() }
+                }
             } else {
                 broadcastAliveSince = nil
                 statusText = "等屏幕共享开始：点下面蓝色大按钮"
@@ -275,90 +363,242 @@ final class TranscriptionEngine: ObservableObject {
         }
     }
 
-    // MARK: - Speech 识别
+    // MARK: - Speech 识别（探测 / 锁定 / 手动）
+
+    private var isProbing: Bool {
+        isAutoMode && lockedLanguage == nil
+    }
 
     private func startRecognition() {
         stopRecognition()
         recognitionGeneration += 1
         let generation = recognitionGeneration
-        recognizer = SFSpeechRecognizer(locale: Locale(identifier: sourceLanguage.id))
-        guard let recognizer, recognizer.isAvailable else {
-            recognitionStateText = "识别不可用（\(sourceLanguage.displayName) \(sourceLanguage.id)）"
-            statusText = "这个语言的识别暂时不可用，换个语言或等语言包下好"
-            return
-        }
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        // 直播是连续说话，用听写模式而不是短句搜索模式。
-        request.taskHint = .dictation
-        // 1.2 默认不强制本机（见 useOnDeviceRecognition 说明），
-        // 让系统自己选本机或云端。
-        if useOnDeviceRecognition, recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-        recognitionRequest = request
         recognitionStartedAt = Date()
-        recognitionStateText = useOnDeviceRecognition
-            ? "识别中（本机 \(sourceLanguage.id)）"
-            : "识别中（系统自动选 \(sourceLanguage.id)）"
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            Task { @MainActor in
-                // 旧任务的晚到回调（取消/错误）一律忽略，
-                // 否则会把刚启动的新任务又重启掉，连环重启出不了字。
-                guard let self, self.isRunning,
-                      generation == self.recognitionGeneration else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    self.handleRecognized(text, isFinal: result.isFinal)
-                    if result.isFinal {
-                        self.restartRecognition()
-                        return
+        let languages: [SourceLanguage]
+        if isProbing {
+            languages = probeTier == 0
+                ? SourceLanguage.probePrimary
+                : SourceLanguage.probeSecondary
+            probeStartedAt = Date()
+            detectedLanguageText = "自动识别中…"
+            recognitionStateText = "自动探测中（\(languages.map(\.displayName).joined(separator: "/"))）"
+        } else {
+            let language = isAutoMode ? (lockedLanguage ?? sourceLanguage) : sourceLanguage
+            languages = [language]
+            activeLanguage = language
+            recognitionStateText = useOnDeviceRecognition
+                ? "识别中（本机 \(language.id)）"
+                : "识别中（系统自动选 \(language.id)）"
+        }
+
+        var started: [RecognitionLane] = []
+        for language in languages {
+            let lane = RecognitionLane(language: language)
+            lane.recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.id))
+            guard let recognizer = lane.recognizer, recognizer.isAvailable else {
+                lane.dead = true
+                continue
+            }
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            // 直播是连续说话，用听写模式而不是短句搜索模式。
+            request.taskHint = .dictation
+            // 默认不强制本机（见 useOnDeviceRecognition 说明），
+            // 让系统自己选本机或云端。
+            if useOnDeviceRecognition, recognizer.supportsOnDeviceRecognition {
+                request.requiresOnDeviceRecognition = true
+            }
+            lane.request = request
+            lane.task = recognizer.recognitionTask(with: request) { [weak self, weak lane] result, error in
+                Task { @MainActor in
+                    // 旧任务的晚到回调（取消/错误）一律忽略，
+                    // 否则会把刚启动的新任务又重启掉，连环重启出不了字。
+                    guard let self, let lane, self.isRunning,
+                          generation == self.recognitionGeneration,
+                          self.lanes.contains(where: { $0 === lane }) else { return }
+                    if let result {
+                        self.handleResult(result, lane: lane)
+                    }
+                    if let error {
+                        self.handleLaneError(error as NSError, lane: lane)
                     }
                 }
-                if let error {
-                    self.handleRecognitionError(error as NSError)
-                }
             }
+            started.append(lane)
+        }
+        lanes = started
+
+        if lanes.isEmpty {
+            recognitionStateText = "识别不可用（\(languages.map(\.id).joined(separator: ","))）"
+            statusText = "识别暂时不可用，等语言包下好或手动换个语言"
+            return
         }
 
-        // 重启间隙攒下的音频立刻喂给新任务，不丢话。
+        // 重启间隙攒下的音频立刻喂给新通道，不丢话。
         if !pendingSamples.isEmpty {
             let pending = pendingSamples
             pendingSamples = []
-            if let buffer = makePCMBuffer(from: pending) {
-                request.append(buffer)
+            for lane in lanes {
+                if let buffer = makePCMBuffer(from: pending) {
+                    lane.request?.append(buffer)
+                }
             }
         }
     }
 
-    /// 识别错误分类处理。诊断行必须带 domain+code 原文，
+    private func handleResult(_ result: SFSpeechRecognitionResult, lane: RecognitionLane) {
+        let text = result.bestTranscription.formattedString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        // 评分：字数 × 语言权重 × 置信度修正。置信度为 0（中间结果常见）
+        // 时不惩罚，按 0.6 算；有真实置信度时高置信加分、低置信减分。
+        let segments = result.bestTranscription.segments
+        let confidences = segments.map(\.confidence).filter { $0 > 0 }
+        let avgConfidence = confidences.isEmpty
+            ? 0.6
+            : Double(confidences.reduce(0, +)) / Double(confidences.count)
+        lane.bestText = text
+        lane.score = Double(text.count) * lane.language.probeScoreWeight
+            * (0.5 + avgConfidence)
+
+        if isProbing {
+            // 探测期间不干等锁定：最领先那路的半句立刻上字幕翻译。
+            if let leader = lanes.max(by: { $0.score < $1.score }), leader === lane {
+                activeLanguage = lane.language
+                detectedLanguageText = "自动识别中…（暂定\(lane.language.displayName)）"
+                handleRecognized(text, isFinal: false, language: lane.language,
+                                 recordHistory: false)
+            }
+            evaluateProbeIfNeeded()
+            return
+        }
+
+        lastRecognizedAt = Date()
+        if result.isFinal {
+            if avgConfidence < 0.25 {
+                lowConfidenceFinals += 1
+            } else {
+                lowConfidenceFinals = 0
+            }
+            handleRecognized(text, isFinal: true, language: lane.language,
+                             recordHistory: true)
+            restartRecognition()
+        } else {
+            handleRecognized(text, isFinal: false, language: lane.language,
+                             recordHistory: false)
+        }
+    }
+
+    /// 探测判定：够强提前锁定；到时比评分锁定/换梯队/回退。
+    /// 防抖：锁定后不轻易切换，只靠 15 秒无字或连续低置信重探。
+    private func evaluateProbeIfNeeded() {
+        guard isRunning, isProbing, !lanes.isEmpty else { return }
+        let elapsed = Date().timeIntervalSince(probeStartedAt)
+        let ranked = lanes.sorted { $0.score > $1.score }
+        guard let best = ranked.first else { return }
+        let secondScore = ranked.count > 1 ? ranked[1].score : 0
+
+        // 提前锁定：探了 3.5 秒以上、领先明显，不等满 7 秒。
+        if elapsed >= 3.5, best.score >= 18,
+           best.score >= secondScore * 1.6 + 6 {
+            lockLanguage(best.language, provisionalText: best.bestText)
+            return
+        }
+        guard elapsed >= probeSeconds else { return }
+
+        if best.score >= 8 {
+            lockLanguage(best.language, provisionalText: best.bestText)
+        } else if probeTier == 0 {
+            probeTier = 1
+            recognitionStateText = "自动探测中（换泰/越/法/德）"
+            restartRecognition()
+        } else if lastAudibleAt != nil,
+                  Date().timeIntervalSince(lastAudibleAt ?? .distantPast) < probeSeconds {
+            // 两梯队都探不出但确实有声音：先按手动兜底语言锁定出字，
+            // 15 秒无字会自动重探，不会一直错下去。
+            lockLanguage(sourceLanguage, provisionalText: "")
+        } else {
+            // 没声音就别乱锁：回到第一梯队继续等主播开口。
+            probeTier = 0
+            restartRecognition()
+        }
+    }
+
+    private func lockLanguage(_ language: SourceLanguage, provisionalText: String) {
+        lockedLanguage = language
+        lockedAt = Date()
+        lastRecognizedAt = Date()
+        lowConfidenceFinals = 0
+        activeLanguage = language
+        detectedLanguageText = "已锁定：\(language.displayName)→中文"
+        recognitionStateText = "识别中（已锁定\(language.displayName) \(language.id)）"
+        // 锁定瞬间把已识别的半句立刻翻出来，不等下一句。
+        if !provisionalText.isEmpty {
+            lastTranslatedSource = ""
+            handleRecognized(provisionalText, isFinal: false,
+                             language: language, recordHistory: false)
+        }
+        restartRecognition()
+    }
+
+    /// 锁定后重探条件：有声音但 15 秒没出字，或锁定满 30 秒后
+    /// 连续 3 句低置信定稿（疑似主播换了语言）。
+    private func checkRelockIfNeeded() {
+        guard isRunning, isAutoMode, lockedLanguage != nil else { return }
+        let now = Date()
+        let audibleRecently = lastAudibleAt.map {
+            now.timeIntervalSince($0) < 5
+        } ?? false
+        let silentTooLong = audibleRecently
+            && now.timeIntervalSince(lastRecognizedAt) > relockSilenceSeconds
+        let lowConfidence = lowConfidenceFinals >= 3
+            && now.timeIntervalSince(lockedAt) > 30
+        guard silentTooLong || lowConfidence else { return }
+        lockedLanguage = nil
+        probeTier = 0
+        lowConfidenceFinals = 0
+        detectedLanguageText = "自动识别中…"
+        recognitionStateText = "没听清，重新自动识别语言"
+        restartRecognition()
+    }
+
+    /// 单路错误分类。诊断行必须带 domain+code 原文，
     /// 1.1 只显示「识别出错」真机上根本定位不了。
     /// 常见码（Apple 文档/社区一致口径）：
-    /// - kAFAssistantErrorDomain 1110：没识别到说话（静音/噪音），
-    ///   不是故障，快速重启继续听，不误报出错、不切本机设置；
-    /// - kLSRErrorDomain 102：本机识别资源没装好，关本机强制；
-    /// - kLSRErrorDomain 201：Siri/听写被关，明示去设置，慢速重试；
-    /// - kLSRErrorDomain 301：请求被取消（多半是自己重启），忽略；
-    /// - kAFAssistantErrorDomain 1100：上一个实例还没结束，退避久一点；
-    /// - 203/1101/1107：识别连接失败/中断，退避重启。
-    private func handleRecognitionError(_ error: NSError) {
+    /// - 1110：没识别到说话（静音/噪音），不是故障，快速重启继续听；
+    /// - 102/300：本机识别资源没装好，关本机强制；
+    /// - 201：Siri/听写被关，明示去设置，慢速重试；
+    /// - 301：请求被取消（多半是自己重启），忽略；
+    /// - 1100：上一个实例还没结束，退避久一点。
+    /// 探测时单路出错只废掉这一路，其余路继续比；全废才整体重启。
+    private func handleLaneError(_ error: NSError, lane: RecognitionLane) {
         let tag = "\(error.domain) \(error.code)"
-        switch (error.domain, error.code) {
-        case (_, 1110):
+        if error.code == 301 { return }
+        if isProbing {
+            lane.dead = true
+            lane.request = nil
+            if error.code == 201 {
+                recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
+            }
+            if lanes.allSatisfy({ $0.dead }) {
+                restartRecognitionThrottled(delay: error.code == 201 ? 5 : 1)
+            }
+            return
+        }
+        switch error.code {
+        case 1110:
             recognitionStateText = "正在听（暂时没识别到说话，\(tag)）"
             restartRecognitionThrottled(delay: 0.3)
-        case (_, 301):
-            // 自己取消的，不重启、不报错。
-            return
-        case (_, 102), (_, 300):
+        case 102, 300:
             useOnDeviceRecognition = false
             recognitionStateText = "本机识别资源没就绪，改系统自动选（\(tag)）"
             restartRecognitionThrottled(delay: 0.5)
-        case (_, 201):
+        case 201:
             recognitionStateText = "Siri/听写没开，识别用不了（\(tag)）：去设置打开 Siri 和听写"
             restartRecognitionThrottled(delay: 5)
-        case (_, 1100):
+        case 1100:
             recognitionStateText = "识别重启中（上一个还没结束，\(tag)）"
             restartRecognitionThrottled(delay: 1.5)
         default:
@@ -385,38 +625,54 @@ final class TranscriptionEngine: ObservableObject {
         let wait = max(delay, 1 - elapsed)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            guard let self, self.isRunning, self.recognitionRequest == nil else { return }
+            guard let self, self.isRunning, self.lanes.isEmpty else { return }
             self.restartRecognition()
         }
     }
 
     private func stopRecognition() {
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionRequest = nil
-        recognitionTask = nil
+        for lane in lanes {
+            lane.request?.endAudio()
+            lane.task?.cancel()
+            lane.request = nil
+            lane.task = nil
+        }
+        lanes = []
     }
 
-    private func handleRecognized(_ text: String, isFinal: Bool) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        originalText = trimmed
-        recognitionStateText = "识别中（已出字）"
-        // 中间结果也翻，但节流：至少间隔 0.6 秒，且文本变了才翻。
+    private func handleRecognized(
+        _ text: String,
+        isFinal: Bool,
+        language: SourceLanguage,
+        recordHistory: Bool
+    ) {
+        originalText = text
+        recognitionStateText = isProbing
+            ? "自动探测中（已出字）"
+            : "识别中（已出字）"
+        // 中间结果立刻翻，节流 300ms；定稿立刻翻不节流。
+        // 识别和翻译并行：翻译慢不挡下一句识别。
         let now = Date()
-        guard trimmed != lastTranslatedSource,
-              isFinal || now.timeIntervalSince(lastTranslateAt) >= 0.6
+        guard text != lastTranslatedSource,
+              isFinal || now.timeIntervalSince(lastTranslateAt) >= translateThrottleSeconds
         else { return }
-        lastTranslatedSource = trimmed
+        lastTranslatedSource = text
         lastTranslateAt = now
-        translate(trimmed, isFinal: isFinal)
+        translate(text, isFinal: isFinal, language: language,
+                  recordHistory: recordHistory)
     }
 
     // MARK: - Translation 翻译（iOS 26 本机翻译）
 
-    private func translate(_ text: String, isFinal: Bool) {
-        translateTask?.cancel()
-        let sourceCode = sourceLanguage.translationCode
+    private func translate(
+        _ text: String,
+        isFinal: Bool,
+        language: SourceLanguage,
+        recordHistory: Bool
+    ) {
+        translateSequence += 1
+        let sequence = translateSequence
+        let sourceCode = language.translationCode
         translateTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -427,18 +683,19 @@ final class TranscriptionEngine: ObservableObject {
                     target: Locale.Language(identifier: "zh-Hans")
                 )
                 let response = try await session.translate(text)
-                guard !Task.isCancelled else { return }
+                // 只认最新一次翻译，旧的晚回来不覆盖新字幕。
+                guard sequence == self.translateSequence else { return }
                 self.translatedText = response.targetText
-                if isFinal {
+                if isFinal, recordHistory {
                     self.appendHistory(original: text, translated: response.targetText)
                 }
                 self.publishSubtitle()
             } catch {
                 // 语言包没下好或翻译失败：先把原文顶上，不让字幕窗空白。
-                guard !Task.isCancelled else { return }
+                guard sequence == self.translateSequence else { return }
                 self.translatedText = text
                 self.languagePackText = "翻译语言包没就绪，先显示原文"
-                if isFinal {
+                if isFinal, recordHistory {
                     self.appendHistory(original: text, translated: text)
                 }
                 self.publishSubtitle()

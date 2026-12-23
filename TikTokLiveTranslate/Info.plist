@@ -41,7 +41,7 @@
 		<string>audio</string>
 	</array>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>把直播里的外语识别成文字，再翻译成中文显示</string>
+	<string>把直播/视频里的外语识别成文字，再翻译成中文显示；屏幕上的评论和标题只在这台手机里识别翻译，不存不上传</string>
 	<!-- 共享开始后自动打开 TikTok 要查这两个 scheme -->
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
@@ -49,6 +49,6 @@
 		<string>snssdk1233</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>语音识别需要此权限；本软件只听直播声音，不录你的声音</string>
+	<string>语音识别需要此权限；本软件只听直播/视频声音，不录你的声音，屏幕画面只在本机识别不上传</string>
 </dict>
 </plist>
