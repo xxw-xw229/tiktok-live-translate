@@ -14,7 +14,8 @@ import Vision
 /// TikTok/YouTube 的评论标题不受影响。
 @MainActor
 final class ScreenTextEngine: ObservableObject {
-    /// 最新几条屏幕文字中文翻译（新的在前，最多 2 条），
+    /// 最新几条屏幕文字中文翻译（新的在前，最多保留 3 条；
+    /// 实际显示 1/2/3 条由设置决定），
     /// 只显示在「屏幕评论」区，和主播说的话彻底分开。
     @Published private(set) var lines: [String] = []
     /// 状态一句话：未开启/等共享画面/已识别 x 行/黑屏读不到/发热降帧。
@@ -371,10 +372,10 @@ final class ScreenTextEngine: ObservableObject {
                     && !Self.isTranslatedGiftNoise($0)
                     && !Self.isSymbolGarbage($0)
             }
-            // 新的在前，只留最新 2 条，评论区不刷屏不盖主播。
+            // 新的在前，保留最新 3 条；显示条数由设置截取。
             // clean 为空时不发布，旧评论继续留着，不闪空。
             if !clean.isEmpty {
-                self.publishLines(Array((clean + self.lines).prefix(2)))
+                self.publishLines(Array((clean + self.lines).prefix(3)))
             }
         }
     }

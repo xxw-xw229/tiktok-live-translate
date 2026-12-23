@@ -57,6 +57,84 @@ private final class MusicClassifyObserver: NSObject, SNResultsObserving {
     func requestDidComplete(_ request: SNRequest) {}
 }
 
+/// 中文朗读：系统语音合成读译文。默认全关，用户在设置里
+/// 打开才读（系统语音合成不需要额外权限弹窗）。
+/// 主播译文优先：新句打断旧句立刻读，不排队堆积；
+/// 评论只在没人说话时读最新一条，绝不跟主播抢声、不吵。
+@MainActor
+private final class ChineseNarrator {
+    enum Kind { case speech, comment }
+    private let synthesizer = AVSpeechSynthesizer()
+    private var currentKind: Kind?
+    private var lastSpeechText = ""
+    private var recentCommentTexts: [String] = []
+
+    private func utterance(_ text: String, rate: Float) -> AVSpeechUtterance {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = min(0.7, max(0.3, rate))
+        utterance.volume = 1
+        return utterance
+    }
+
+    /// 读主播新一句译文：同一句不重复读；新句来打断旧句。
+    func speakSpeech(_ text: String, rate: Float) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 2, clean != lastSpeechText else { return }
+        lastSpeechText = clean
+        synthesizer.stopSpeaking(at: .immediate)
+        currentKind = .speech
+        synthesizer.speak(utterance(clean, rate: rate))
+    }
+
+    /// 读评论：只读最新一条没读过的；正在读主播时直接跳过
+    /// （不排队，免得读过期评论）；纯用户名/符号行不读。
+    func speakComment(lines: [String], rate: Float) {
+        guard !synthesizer.isSpeaking else {
+            // 忙时这一批评论标记已见，不补读旧的。
+            for line in lines where !recentCommentTexts.contains(line) {
+                recentCommentTexts.append(line)
+            }
+            trimRecentComments()
+            return
+        }
+        for line in lines {
+            let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !recentCommentTexts.contains(clean) else { continue }
+            recentCommentTexts.append(clean)
+            trimRecentComments()
+            let chineseCount = clean.unicodeScalars.filter {
+                (0x4E00...0x9FFF).contains($0.value)
+            }.count
+            guard chineseCount >= 2 else { continue }
+            currentKind = .comment
+            synthesizer.speak(utterance(clean, rate: rate))
+            return
+        }
+    }
+
+    private func trimRecentComments() {
+        if recentCommentTexts.count > 30 {
+            recentCommentTexts.removeFirst(recentCommentTexts.count - 30)
+        }
+    }
+
+    /// 关某个朗读开关时立刻停读那一路，不误停另一路。
+    func stop(_ kind: Kind) {
+        if currentKind == kind {
+            synthesizer.stopSpeaking(at: .immediate)
+            currentKind = nil
+        }
+        if kind == .speech { lastSpeechText = "" }
+    }
+
+    func stopAll() {
+        synthesizer.stopSpeaking(at: .immediate)
+        currentKind = nil
+        lastSpeechText = ""
+    }
+}
+
 /// 主 App 的发动机：从共享环形缓冲读扩展转发的直播/视频声音，
 /// 用 Speech 识别成原文，用 Translation 框架翻成简体中文。
 ///
@@ -111,6 +189,41 @@ final class TranscriptionEngine: ObservableObject {
     /// 是否屏蔽背景音乐，默认开，设置第二层可关。
     @Published private(set) var musicShieldEnabled: Bool =
         UserDefaults.standard.object(forKey: "settings.blockMusic") as? Bool ?? true
+    /// 主播说话翻译开关，默认开。关掉后保留原文识别和显示，
+    /// 只停中文翻译请求；重新打开立刻补翻当前句。
+    @Published private(set) var speechTranslationEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.speechTranslation")
+            as? Bool ?? true
+    /// 主播译文中文朗读开关，默认关。用户打开才把主播的
+    /// 中文译文读出来；系统语音合成不需要额外权限弹窗。
+    @Published private(set) var speechNarrationEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.narrateSpeech")
+            as? Bool ?? false
+    /// 评论中文朗读开关，默认关，避免吵。打开后只在没读
+    /// 主播时读最新一条评论。
+    @Published private(set) var commentNarrationEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.narrateComments")
+            as? Bool ?? false
+    /// 朗读语速（系统语音速率，默认 0.5），设置滑杆调节。
+    /// 实际读速还会随翻译速度滑杆小幅联动：快端跟紧一点。
+    @Published var narrationRate: Double = min(0.65, max(0.35,
+        UserDefaults.standard.object(forKey: "settings.narrationRate")
+            as? Double ?? 0.5)) {
+        didSet {
+            let clamped = min(0.65, max(0.35, narrationRate))
+            if clamped != narrationRate {
+                narrationRate = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped,
+                                      forKey: "settings.narrationRate")
+        }
+    }
+    private let narrator = ChineseNarrator()
+    /// 实际朗读速率：基础语速 + 翻译速度联动（±约 0.05）。
+    private var effectiveNarrationRate: Float {
+        Float(narrationRate + (translationSpeed - 0.54) * 0.1)
+    }
     /// 是否自动识别语言，默认开（全自动不用手动）。
     @Published private(set) var isAutoMode: Bool =
         UserDefaults.standard.object(forKey: "settings.autoLanguage") as? Bool ?? true
@@ -196,7 +309,7 @@ final class TranscriptionEngine: ObservableObject {
                                          recordHistory: Bool)?
     private var pendingSendTask: Task<Void, Never>?
     private var lastTranslationDisplayAt = Date.distantPast
-    private var pendingDisplayTranslation: (source: String, translated: String)?
+    private var pendingDisplayTranslation: (source: String, translated: String, isFinal: Bool)?
     private var pendingDisplayTask: Task<Void, Never>?
     /// 翻译单飞队列：在途只跑一句，期间来的新半句只留最新一句排队，
     /// 在途完成立刻翻排队句。绝不取消在途翻译——2.3 起每来新半句
@@ -295,6 +408,9 @@ final class TranscriptionEngine: ObservableObject {
     private var displayedLanguage: SourceLanguage = .fallback
 
     init() {
+        if !speechTranslationEnabled {
+            translatedText = "主播说话翻译已关闭"
+        }
         // 冷启动立刻查一次：闪退/重启后扩展可能还在跑，
         // 第一眼就要显示对，不要等音频泵或下一轮轮询。
         refreshBroadcastState()
@@ -365,6 +481,71 @@ final class TranscriptionEngine: ObservableObject {
         }
     }
 
+    /// 开/关主播说话翻译。关掉立刻清掉待翻/排队/待显示译文，
+    /// 原文继续识别显示；打开时立刻补翻当前句，不用重启。
+    func setSpeechTranslationEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled,
+                                  forKey: "settings.speechTranslation")
+        guard enabled != speechTranslationEnabled else { return }
+        speechTranslationEnabled = enabled
+        if !enabled {
+            narrator.stop(.speech)
+            queuedTranslate = nil
+            pendingSendTranslation = nil
+            pendingSendTask?.cancel()
+            pendingSendTask = nil
+            pendingDisplayTranslation = nil
+            pendingDisplayTask?.cancel()
+            pendingDisplayTask = nil
+            lastTranslatedSource = ""
+            displayedTranslationSource = ""
+            translatedText = "主播说话翻译已关闭"
+            publishSubtitle()
+            return
+        }
+        if translatedText == "主播说话翻译已关闭" {
+            translatedText = ""
+        }
+        publishSubtitle()
+        if isRunning, !isMusicShielded, !originalText.isEmpty,
+           translateInFlightSource == nil {
+            requestTranslation(originalText, isFinal: false,
+                               language: displayedLanguage,
+                               recordHistory: false)
+        }
+    }
+
+    /// 开/关主播译文朗读。默认关；关掉立刻停读。
+    func setSpeechNarrationEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled,
+                                  forKey: "settings.narrateSpeech")
+        speechNarrationEnabled = enabled
+        if !enabled {
+            narrator.stop(.speech)
+        } else if speechTranslationEnabled, !isMusicShielded,
+                  !translatedText.isEmpty,
+                  !translatedText.hasPrefix("翻译失败"),
+                  translatedText != "主播说话翻译已关闭" {
+            // 刚打开就把当前这句读出来，让用户立刻知道生效了。
+            narrator.speakSpeech(translatedText, rate: effectiveNarrationRate)
+        }
+    }
+
+    /// 开/关评论朗读。默认关；关掉立刻停读评论那一路。
+    func setCommentNarrationEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled,
+                                  forKey: "settings.narrateComments")
+        commentNarrationEnabled = enabled
+        if !enabled { narrator.stop(.comment) }
+    }
+
+    /// 评论新一批到达时由界面调用：开关开着才读，
+    /// 只读最新一条、不跟主播抢声（见 ChineseNarrator）。
+    func narrateComments(lines: [String]) {
+        guard commentNarrationEnabled, isRunning else { return }
+        narrator.speakComment(lines: lines, rate: effectiveNarrationRate)
+    }
+
     // MARK: - 启停
 
     func start() {
@@ -405,6 +586,7 @@ final class TranscriptionEngine: ObservableObject {
     }
 
     func stop() {
+        narrator.stopAll()
         userStoppedTranslation = true
         isRunning = false
         pumpTimer?.invalidate()
@@ -756,6 +938,7 @@ final class TranscriptionEngine: ObservableObject {
         guard shielded != isMusicShielded else { return }
         isMusicShielded = shielded
         if shielded {
+            narrator.stop(.speech)
             // 屏蔽期间排队的待翻句作废，免得解除后翻出歌词。
             queuedTranslate = nil
             recognitionStateText = "背景音乐，已屏蔽（主播开口自动恢复）"
@@ -1218,14 +1401,17 @@ final class TranscriptionEngine: ObservableObject {
             // 停说话约 4 秒：原文+中文自动清空（窗里显示淡字
             // 「正在听…」），评论区不受影响。在途翻译作废，
             // 免得清空后旧译文又冒出来。
-            guard !originalText.isEmpty || !translatedText.isEmpty else { return }
+            guard !originalText.isEmpty
+                || (speechTranslationEnabled && !translatedText.isEmpty)
+            else { return }
             // 记下被清掉的全文：同一代次同一句 partial 再回来
             // 不许复活（见 silenceClearedText 说明），原文中文同清。
             silenceClearedText = lastFullRecognizedText
             silenceClearedGeneration = recognitionGeneration
             silenceClearedLanguageID = activeLanguage.id
             originalText = ""
-            translatedText = ""
+            translatedText = speechTranslationEnabled
+                ? "" : "主播说话翻译已关闭"
             lastTranslatedSource = ""
             displayedTranslationSource = ""
             pendingDisplayTranslation = nil
@@ -1251,7 +1437,7 @@ final class TranscriptionEngine: ObservableObject {
     /// 翻译看门狗（10Hz 检查）：原文还在、中文空着、没在途也没
     /// 排队，就补翻当前句。单飞队列正常时很少触发，只兜底。
     private func checkTranslationWatchdog() {
-        guard isRunning, !isMusicShielded,
+        guard isRunning, speechTranslationEnabled, !isMusicShielded,
               !originalText.isEmpty,
               translatedText.isEmpty || displayedTranslationSource != originalText,
               translateInFlightSource == nil, queuedTranslate == nil,
@@ -1428,6 +1614,8 @@ final class TranscriptionEngine: ObservableObject {
         if sentence == displayedTranslationSource, !translatedText.isEmpty {
             return
         }
+        // 主播翻译关掉时只保留原文，不送翻、不排队。
+        guard speechTranslationEnabled else { return }
         let delay = translationSendDelaySeconds
         if isFinal || delay <= 0.05 {
             pendingSendTranslation = nil
@@ -1455,7 +1643,7 @@ final class TranscriptionEngine: ObservableObject {
         pendingSendTranslation = nil
         pendingSendTask?.cancel()
         pendingSendTask = nil
-        guard isRunning, !isMusicShielded,
+        guard isRunning, speechTranslationEnabled, !isMusicShielded,
               pending.text == originalText else { return }
         requestTranslation(pending.text, isFinal: false,
                            language: pending.language,
@@ -1465,7 +1653,7 @@ final class TranscriptionEngine: ObservableObject {
     /// 译文上屏稳定器：当前译文还没显示满最短时长时，
     /// 新译文只留最新一句排队，到点直接替换；中间不清空。
     /// 第一句/当前为空立刻上屏，不增加首字延迟。
-    private func showTranslation(source: String, translated: String) {
+    private func showTranslation(source: String, translated: String, isFinal: Bool = false) {
         guard translated != translatedText || source != displayedTranslationSource else {
             pendingDisplayTranslation = nil
             return
@@ -1477,6 +1665,11 @@ final class TranscriptionEngine: ObservableObject {
         let isNextSentence = displayedTranslationSource.isEmpty
             || (!source.hasPrefix(displayedTranslationSource)
                 && !displayedTranslationSource.hasPrefix(source))
+        // 朗读只读真正的新句或定稿句：半句修正不反复读，
+        // 同一句去重在朗读器里。开关关着什么都不读。
+        let shouldNarrate = speechNarrationEnabled
+            && speechTranslationEnabled && !isMusicShielded
+            && (isNextSentence || isFinal)
         if translatedText.isEmpty || isNextSentence
             || elapsed >= minTranslationDisplaySeconds {
             pendingDisplayTranslation = nil
@@ -1486,9 +1679,12 @@ final class TranscriptionEngine: ObservableObject {
             displayedTranslationSource = source
             lastTranslationDisplayAt = Date()
             publishSubtitle()
+            if shouldNarrate {
+                narrator.speakSpeech(translated, rate: effectiveNarrationRate)
+            }
             return
         }
-        pendingDisplayTranslation = (source, translated)
+        pendingDisplayTranslation = (source, translated, isFinal)
         guard pendingDisplayTask == nil else { return }
         let wait = minTranslationDisplaySeconds - elapsed
         pendingDisplayTask = Task { @MainActor [weak self] in
@@ -1496,7 +1692,8 @@ final class TranscriptionEngine: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.pendingDisplayTask = nil
             guard let pending = self.pendingDisplayTranslation,
-                  self.isRunning, !self.isMusicShielded,
+                  self.isRunning, self.speechTranslationEnabled,
+                  !self.isMusicShielded,
                   !self.originalText.isEmpty else {
                 self.pendingDisplayTranslation = nil
                 return
@@ -1506,6 +1703,11 @@ final class TranscriptionEngine: ObservableObject {
             self.displayedTranslationSource = pending.source
             self.lastTranslationDisplayAt = Date()
             self.publishSubtitle()
+            if pending.isFinal, self.speechNarrationEnabled,
+               self.speechTranslationEnabled, !self.isMusicShielded {
+                self.narrator.speakSpeech(pending.translated,
+                                          rate: self.effectiveNarrationRate)
+            }
             // 显示的仍落后于当前原文且没人在翻时，立刻补翻最新句。
             if self.displayedTranslationSource != self.originalText,
                self.translateInFlightSource == nil,
@@ -1527,10 +1729,11 @@ final class TranscriptionEngine: ObservableObject {
         language: SourceLanguage,
         recordHistory: Bool
     ) {
+        guard speechTranslationEnabled else { return }
         let cacheKey = "\(language.translationCode)|\(text)"
         if let cached = translationCache[cacheKey] {
             if text == originalText || originalText.hasPrefix(text) {
-                showTranslation(source: text, translated: cached)
+                showTranslation(source: text, translated: cached, isFinal: isFinal)
                 lastTranslatedSource = text
                 lastTranslationError = ""
                 if isFinal, recordHistory {
@@ -1593,6 +1796,12 @@ final class TranscriptionEngine: ObservableObject {
         recordHistory: Bool
     ) {
         translateInFlightSource = nil
+        // 翻译途中用户关掉主播翻译：结果直接丢弃，不盖关闭提示，
+        // 也不再接着翻排队句。
+        guard speechTranslationEnabled else {
+            queuedTranslate = nil
+            return
+        }
         // 这句还相关吗：原文没变、或原文是它的后续半句（主播还在
         // 说同一句）都上屏——译文比原文旧半个词也比没有强，
         // 排队句马上会刷新。原文已换新句/已清空则丢弃不盖字幕。
@@ -1608,7 +1817,7 @@ final class TranscriptionEngine: ObservableObject {
             if stillRelevant,
                text == originalText || lastTranslatedSource == text
                 || displayedTranslationSource != originalText {
-                showTranslation(source: text, translated: translated)
+                showTranslation(source: text, translated: translated, isFinal: isFinal)
                 if isFinal, recordHistory {
                     appendHistory(original: text, translated: translated)
                 }

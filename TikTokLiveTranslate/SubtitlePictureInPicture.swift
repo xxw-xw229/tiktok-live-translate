@@ -116,6 +116,16 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     @Published private(set) var frameDiagnosticText = "字幕窗帧：还没喂过"
     /// 音频会话诊断：类别 + 激活是否成功，诊断行显示。
     @Published private(set) var audioSessionText = "音频会话未激活"
+    /// 主播说话翻译是否显示。关掉时保留原文和固定布局，
+    /// 中文区只显示关闭提示；评论区不受影响。
+    @Published private(set) var speechTranslationEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.speechTranslation")
+            as? Bool ?? true
+    /// 屏幕评论翻译是否显示。关掉时整区（分隔线/标签/评论）
+    /// 都不画，但保留原高度，说话区不上下跳。
+    @Published private(set) var screenTranslationEnabled: Bool =
+        UserDefaults.standard.object(forKey: "settings.screenText")
+            as? Bool ?? true
 
     /// 字号三档和双语开关，记住上次选择。
     @Published var fontSize: SubtitleFontSize {
@@ -128,6 +138,36 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(bilingual, forKey: "settings.bilingual")
             enqueueFrame()
+        }
+    }
+    /// 小窗背景不透明度 0.35~1：往左更透、少挡直播画面，
+    /// 往右更实、字更清楚。拖动立刻重渲染并记住。
+    @Published var backgroundOpacity: Double {
+        didSet {
+            let clamped = min(max(backgroundOpacity, 0.35), 1)
+            if clamped != backgroundOpacity {
+                backgroundOpacity = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped,
+                                      forKey: "settings.subtitleBackgroundOpacity")
+            displayLayer.backgroundColor = UIColor.clear.cgColor
+            enqueueFrame(force: true)
+        }
+    }
+    /// 评论显示条数 1/2/3，默认 2。改完立刻按新条数显示；
+    /// 评论引擎保留最多 3 条，调大时已有第三条能马上出来。
+    @Published var commentLineLimit: Int {
+        didSet {
+            let clamped = min(max(commentLineLimit, 1), 3)
+            if clamped != commentLineLimit {
+                commentLineLimit = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped,
+                                      forKey: "settings.commentLineLimit")
+            currentScreenLines = Array(currentScreenLines.prefix(clamped))
+            enqueueFrame(force: true)
         }
     }
     /// 字幕窗大小四档，记住上次选择。改档立刻生效：
@@ -298,6 +338,14 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         let savedSize = UserDefaults.standard.string(forKey: "settings.subtitleFontSize")
         fontSize = SubtitleFontSize(rawValue: savedSize ?? "") ?? .medium
         bilingual = UserDefaults.standard.object(forKey: "settings.bilingual") as? Bool ?? true
+        backgroundOpacity = min(max(
+            UserDefaults.standard.object(
+                forKey: "settings.subtitleBackgroundOpacity") as? Double ?? 1,
+            0.35), 1)
+        commentLineLimit = min(max(
+            UserDefaults.standard.object(
+                forKey: "settings.commentLineLimit") as? Int ?? 2,
+            1), 3)
         let savedWindow = UserDefaults.standard.string(forKey: "settings.subtitleWindowSize")
         let preset = SubtitleWindowSize(rawValue: savedWindow ?? "") ?? .medium
         windowSize = preset
@@ -317,7 +365,10 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             : preset.frameSize
         super.init()
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1).cgColor
+        // 背景透明度由帧本身的 alpha 决定，层底必须透明，
+        // 否则不透明层底会把半透明字幕窗重新垫成黑窗。
+        displayLayer.backgroundColor = UIColor.clear.cgColor
+        displayLayer.isOpaque = false
         displayLayer.contentsScale = UIScreen.main.scale
         // 必须给 displayLayer 一个 timebase，画中画才认它在“播放”。
         // 顺序不能错：先把 timebase 赋给 layer，再设时间和速率。
@@ -597,6 +648,20 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         }
     }
 
+    /// 设置开关立刻同步到小窗，不用重启或重新飘窗。
+    func setSpeechTranslationEnabled(_ enabled: Bool) {
+        guard enabled != speechTranslationEnabled else { return }
+        speechTranslationEnabled = enabled
+        enqueueFrame(force: true)
+    }
+
+    func setScreenTranslationEnabled(_ enabled: Bool) {
+        guard enabled != screenTranslationEnabled else { return }
+        screenTranslationEnabled = enabled
+        if !enabled { currentScreenLines = [] }
+        enqueueFrame(force: true)
+    }
+
     /// 新字幕到了就立刻刷一帧（限频合并，尾帧不丢）。
     func update(original: String, translated: String) {
         // 不显示任何占位字（用户要求删掉「正在听/翻译中」）：
@@ -611,7 +676,8 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
 
     /// 屏幕文字翻译更新（评论/标题），显示在字幕窗下区小字。
     func updateScreen(lines: [String]) {
-        let trimmed = Array(lines.prefix(2))
+        let trimmed = screenTranslationEnabled
+            ? Array(lines.prefix(commentLineLimit)) : []
         guard trimmed != currentScreenLines else { return }
         currentScreenLines = trimmed
         enqueueFrame()
@@ -665,7 +731,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             currentTranslated,
             currentScreenLines.joined(separator: "\u{1}"),
             languageLabel,
+            speechTranslationEnabled ? "speech-on" : "speech-off",
+            screenTranslationEnabled ? "screen-on" : "screen-off",
             fontSize.rawValue,
+            "\(Int((backgroundOpacity * 100).rounded()))",
+            "\(commentLineLimit)",
             "\(Int(frameSize.width))x\(Int(frameSize.height))",
             "\(frameFontScale)",
         ].joined(separator: "\u{2}")
@@ -707,7 +777,11 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
             original: bilingual ? currentOriginal : "",
             translated: currentTranslated,
             screenLines: currentScreenLines,
-            languageLabel: languageLabel,
+            speechTranslationEnabled: speechTranslationEnabled,
+            screenTranslationEnabled: screenTranslationEnabled,
+            languageLabel: speechTranslationEnabled ? languageLabel : "翻译已关闭",
+            backgroundOpacity: CGFloat(backgroundOpacity),
+            commentLineLimit: commentLineLimit,
             fontSize: fontSize,
             fontScale: frameFontScale,
             size: frameSize,
@@ -912,7 +986,11 @@ enum SubtitleRenderer {
         original: String,
         translated: String,
         screenLines: [String],
+        speechTranslationEnabled: Bool,
+        screenTranslationEnabled: Bool,
         languageLabel: String,
+        backgroundOpacity: CGFloat,
+        commentLineLimit: Int,
         fontSize: SubtitleFontSize,
         fontScale: CGFloat,
         size: CGSize,
@@ -970,11 +1048,14 @@ enum SubtitleRenderer {
         UIGraphicsPushContext(context)
         defer { UIGraphicsPopContext() }
 
-        // 背景：不透明深灰（旧版 alpha 0.95，预乘后可能被合成成黑），
+        // 先清掉缓冲池旧帧：背景半透明时不清会透出上一帧残影。
+        context.clear(CGRect(origin: .zero, size: size))
+        // 背景：深灰，透明度按设置（默认不透明），
         // 克制纯色加顶部一条极细高光，像一块高级玻璃屏，不发光。
-        UIColor(red: 0.055, green: 0.055, blue: 0.065, alpha: 1).setFill()
+        UIColor(red: 0.055, green: 0.055, blue: 0.065,
+                alpha: min(max(backgroundOpacity, 0.35), 1)).setFill()
         UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
-        UIColor(white: 1, alpha: 0.10).setFill()
+        UIColor(white: 1, alpha: 0.10 * min(max(backgroundOpacity, 0.35), 1)).setFill()
         UIBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: 1)).fill()
 
         // 窄窗边距收一点，给文字多留宽度。
@@ -990,7 +1071,7 @@ enum SubtitleRenderer {
             .font: UIFont.systemFont(ofSize: 19 * fontScale, weight: .semibold),
             .foregroundColor: UIColor(white: 0.55, alpha: 1),
         ]
-        ("主播说的话" as NSString).draw(
+        ((speechTranslationEnabled ? "主播说的话" : "主播原文") as NSString).draw(
             at: CGPoint(x: padding, y: 14 * layoutScale),
             withAttributes: labelAttrs
         )
@@ -1008,7 +1089,6 @@ enum SubtitleRenderer {
             context: nil
         )
 
-        let hasScreen = !screenLines.isEmpty
         // 布局（以中档帧高 432 为基准缩放）：标签在顶；原文在上最多 2 行、
         // 中文大字在下最多 3 行（小谢定版顺序）；有评论时底部留
         // 144 给分隔线+标签+评论（每条最多 2 行、最多 2 条）。
@@ -1098,7 +1178,7 @@ enum SubtitleRenderer {
         // 下区「屏幕评论」：细线分隔 + 标签一行 + 评论小字淡字最多 2 条，
         // 每条单独排版、最多 2 行换行完整显示（长了缩字号/显示尾部），
         // 字号明显小于上区说话大字，绝不和说话混排、不截断。
-        do {
+        if screenTranslationEnabled {
             let dividerY = size.height - commentAreaHeight
             UIColor(white: 1, alpha: 0.10).setFill()
             UIBezierPath(
@@ -1112,11 +1192,12 @@ enum SubtitleRenderer {
                 at: CGPoint(x: padding, y: dividerY + 8 * layoutScale),
                 withAttributes: tagAttrs
             )
-            let lines = Array(screenLines.prefix(size.height < 340 ? 1 : 2))
+            let lines = Array(screenLines.prefix(min(max(commentLineLimit, 1), 3)))
             let commentsY = dividerY + max(24, 36 * layoutScale)
             let commentsHeight = size.height - commentsY - 10 * layoutScale
             let perLineHeight = lines.count > 1
-                ? (commentsHeight - 4) / 2
+                ? (commentsHeight - CGFloat(lines.count - 1) * 4)
+                    / CGFloat(lines.count)
                 : commentsHeight
             var lineY = commentsY
             for line in lines {

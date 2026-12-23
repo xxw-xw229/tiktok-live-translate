@@ -32,11 +32,12 @@ struct ContentView: View {
     /// 设置第二层（sheet）：所有开关/手动语言/检查/诊断都在里面。
     @State private var showSettings = false
     @State private var copiedHint = ""
+    @State private var copiedCurrentHint = ""
     /// 点开始共享后自动打开 TikTok，默认开。
     @AppStorage("settings.autoOpenTikTok") private var autoOpenTikTok = true
     /// 自动识别主播语言，默认开（全自动不用手动选）。
     @AppStorage("settings.autoLanguage") private var autoLanguage = true
-    /// 屏幕文字翻译（评论/标题），默认开。
+    /// 屏幕评论翻译（评论/标题），默认开。
     @AppStorage("settings.screenText") private var screenTextEnabled = true
     /// 屏蔽背景音乐（歌词不翻译），默认开。
     @AppStorage("settings.blockMusic") private var blockMusicEnabled = true
@@ -116,7 +117,14 @@ struct ContentView: View {
             engine.setMusicShieldEnabled(blockMusicEnabled)
             screenEngine.setEnabled(screenTextEnabled)
             screenEngine.start()
-            pip.update(original: "", translated: "")
+            pip.setSpeechTranslationEnabled(engine.speechTranslationEnabled)
+            pip.setScreenTranslationEnabled(screenTextEnabled)
+            pip.update(
+                original: engine.originalText,
+                translated: engine.speechTranslationEnabled
+                    ? "" : engine.translatedText
+            )
+            if !screenTextEnabled { pip.updateScreen(lines: []) }
             // 冷启动/闪退重启后扩展可能还在跑：立刻查一次并同步界面，
             // 不要显示「还没开始」让用户重复点。共享在跑就飘窗。
             engine.refreshBroadcastStateNow()
@@ -153,20 +161,37 @@ struct ContentView: View {
         .onChange(of: engine.isMusicShielded) { _, shielded in
             // 屏蔽生效时字幕窗给小提示，免得以为坏了；
             // 解除后等下一句新字幕自然覆盖，不恢复旧句。
-            if shielded {
+            if shielded, engine.speechTranslationEnabled {
                 pip.update(original: "", translated: "♪ 背景音乐，已屏蔽")
+            } else if !shielded {
+                pip.update(original: engine.originalText,
+                           translated: engine.translatedText)
             }
         }
         .onChange(of: screenTextEnabled) { _, enabled in
             screenEngine.setEnabled(enabled)
-            if !enabled { pip.updateScreen(lines: []) }
+            pip.setScreenTranslationEnabled(enabled)
+            if enabled {
+                // 翻译正在跑时立刻恢复读屏，不用重启软件。
+                if engine.isRunning { screenEngine.start() }
+            } else {
+                pip.updateScreen(lines: [])
+            }
         }
         .onChange(of: engine.activeLanguage) { _, _ in
             updateLanguageLabel()
             prepareLanguagePack()
         }
         .onChange(of: screenEngine.lines) { _, lines in
-            pip.updateScreen(lines: lines)
+            pip.updateScreen(lines: screenTextEnabled ? lines : [])
+            // 评论朗读默认关；开着且评论翻译没关才读最新一条。
+            if screenTextEnabled {
+                engine.narrateComments(lines: lines)
+            }
+        }
+        .onChange(of: pip.commentLineLimit) { _, _ in
+            // 调大条数时把引擎保留的第三条立刻送进小窗。
+            pip.updateScreen(lines: screenTextEnabled ? screenEngine.lines : [])
         }
         // 首次使用时触发系统下载语言包，并把状态显示出来，不吞错误。
         .translationTask(translationConfig) { session in
@@ -275,6 +300,15 @@ struct ContentView: View {
             }
             if engine.isMusicShielded {
                 return "♪ 背景音乐，已屏蔽"
+            }
+            if !engine.speechTranslationEnabled, !screenTextEnabled {
+                return "共享已开始，主播和评论翻译都已关闭"
+            }
+            if !engine.speechTranslationEnabled {
+                return "共享已开始，只翻译屏幕评论"
+            }
+            if !screenTextEnabled, !engine.originalText.isEmpty {
+                return "只翻译主播说话，窗飘在 TikTok 上"
             }
             return engine.originalText.isEmpty
                 ? "共享已开始，正在听，自动识别语言中"
@@ -487,7 +521,13 @@ struct ContentView: View {
                      ? (engine.isRunning
                         ? (pip.userClosedWindow && !pip.isActive
                            ? "字幕窗已手动关闭，点「飘出字幕窗」或「打开 TikTok」带窗过去"
-                           : "字幕窗飘在 TikTok 上，评论在下区")
+                           : (!engine.speechTranslationEnabled && !screenTextEnabled
+                              ? "字幕窗飘在 TikTok 上，翻译都已关闭"
+                              : !engine.speechTranslationEnabled
+                                  ? "字幕窗飘在 TikTok 上，只翻评论"
+                                  : screenTextEnabled
+                                      ? "字幕窗飘在 TikTok 上，评论在下区"
+                                      : "字幕窗飘在 TikTok 上，只翻主播"))
                         : "共享已开始，点下面「重新开始」听声音")
                      : "弹窗选「小蟹专属」，再点「开始录制」")
                     .font(.system(size: 13))
@@ -543,7 +583,7 @@ struct ContentView: View {
     private var subtitlePreview: some View {
         VStack(alignment: .leading, spacing: 0) {
             // 上区：主播说的话，原文（英文等）在上、中文大字在下（小谢定版顺序）。
-            Text("主播说的话")
+            Text(engine.speechTranslationEnabled ? "主播说的话" : "主播原文")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
             if pip.bilingual {
@@ -572,19 +612,21 @@ struct ContentView: View {
                        alignment: .topLeading)
                 .padding(.top, 6)
 
+            // 评论翻译关掉时整区隐藏；说话区在上面不跳。
+            if screenTextEnabled {
             // 细分隔线：说话和评论一眼分清，绝不混排。
             Rectangle()
                 .fill(Color.white.opacity(0.10))
                 .frame(height: 1)
                 .padding(.vertical, 20)
 
-            // 下区：屏幕评论，字明显更小更淡，最多 2 条；
+            // 下区：屏幕评论，字明显更小更淡，条数按设置 1/2/3；
             // 没有评论时只一行淡字，不占大块空白。
             Text("屏幕评论")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
             if screenEngine.lines.isEmpty {
-                Text(screenTextEnabled ? "暂无评论翻译" : "屏幕评论翻译已关闭（设置里可打开）")
+                Text("暂无评论翻译")
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.textTertiary)
                     .frame(maxWidth: .infinity, minHeight: 48,
@@ -592,7 +634,7 @@ struct ContentView: View {
                     .padding(.top, 8)
             } else {
                 VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(screenEngine.lines.prefix(2).enumerated()), id: \.offset) { _, line in
+                    ForEach(Array(screenEngine.lines.prefix(pip.commentLineLimit).enumerated()), id: \.offset) { _, line in
                         // 评论多行完整显示，不再单行截断成省略号。
                         Text(line)
                             .font(.system(size: 15))
@@ -605,6 +647,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 48,
                        alignment: .topLeading)
                 .padding(.top, 8)
+            }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -636,7 +679,18 @@ struct ContentView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
+    /// 当前中文能不能复制：主播翻译开着、已有真译文时才行，
+    /// 关闭提示/失败原因/初始提示不复制。
+    private var canCopyCurrentTranslation: Bool {
+        engine.speechTranslationEnabled
+            && !engine.translatedText.isEmpty
+            && engine.translatedText != "还没听到声音，去直播间试试"
+            && !engine.translatedText.hasPrefix("翻译失败")
+            && !engine.translatedText.hasPrefix("♪")
+    }
+
     private var actionRow: some View {
+        VStack(spacing: 10) {
         HStack(spacing: 10) {
             Button {
                 // 点「打开 TikTok」= 明确要去看直播带字幕（2.6 真机：
@@ -673,7 +727,11 @@ struct ContentView: View {
                 Button {
                     engine.start()
                     screenEngine.start()
-                    pip.update(original: "", translated: "")
+                    pip.update(
+                        original: "",
+                        translated: engine.speechTranslationEnabled
+                            ? "" : engine.translatedText
+                    )
                     // 重新开翻译小窗自动打开（停过再开也要飘，
                     // 不只第一次共享时飘）。明确操作，清手动关闭。
                     pip.start(clearManualClose: true)
@@ -682,6 +740,22 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+        Button {
+            guard canCopyCurrentTranslation else { return }
+            UIPasteboard.general.string = engine.translatedText
+            copiedCurrentHint = "已复制当前译文"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                copiedCurrentHint = ""
+            }
+        } label: {
+            smallButtonLabel(
+                copiedCurrentHint.isEmpty ? "复制当前译文" : copiedCurrentHint
+            )
+            .opacity(canCopyCurrentTranslation ? 1 : 0.45)
+        }
+        .buttonStyle(.plain)
+        .disabled(!canCopyCurrentTranslation)
         }
     }
 
@@ -787,6 +861,66 @@ struct ContentView: View {
                 }
             }
             rowDivider
+            Toggle(isOn: Binding(
+                get: { engine.speechTranslationEnabled },
+                set: { enabled in
+                    engine.setSpeechTranslationEnabled(enabled)
+                    pip.setSpeechTranslationEnabled(enabled)
+                    pip.update(original: engine.originalText,
+                               translated: engine.translatedText)
+                }
+            )) {
+                settingLabel(
+                    "主播说话翻译",
+                    "关掉后只显示主播原文，不显示中文译文；屏幕评论不受影响。重新打开立刻翻译当前句。"
+                )
+            }
+            rowDivider
+            Toggle(isOn: $screenTextEnabled) {
+                settingLabel(
+                    "屏幕评论翻译",
+                    "自动读评论、标题翻成中文，显示在「屏幕评论」区。关掉后整区隐藏并停止读屏省电；主播说话不受影响。"
+                )
+            }
+            rowDivider
+            Toggle(isOn: Binding(
+                get: { engine.speechNarrationEnabled },
+                set: { engine.setSpeechNarrationEnabled($0) }
+            )) {
+                settingLabel(
+                    "中文朗读 · 主播译文",
+                    "默认关闭，打开才把主播的中文译文读出来，新一句接上再读、同一句不重复。系统语音合成，不需要额外权限；不打断直播声音，戴耳机也能听。"
+                )
+            }
+            rowDivider
+            Toggle(isOn: Binding(
+                get: { engine.commentNarrationEnabled },
+                set: { engine.setCommentNarrationEnabled($0) }
+            )) {
+                settingLabel(
+                    "中文朗读 · 屏幕评论",
+                    "默认关闭，避免吵。打开后只在没读主播时读最新一条评论，不跟主播抢声。"
+                )
+            }
+            if engine.speechNarrationEnabled || engine.commentNarrationEnabled {
+                rowDivider
+                VStack(alignment: .leading, spacing: 10) {
+                    settingLabel(
+                        "朗读语速",
+                        "往左读慢一点，往右读快一点；还会随上面的翻译速度小幅联动。拖动立刻生效。"
+                    )
+                    HStack(spacing: 10) {
+                        Text("慢")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
+                        Slider(value: $engine.narrationRate, in: 0.35...0.65)
+                        Text("快")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+            }
+            rowDivider
             VStack(alignment: .leading, spacing: 10) {
                 settingLabel(
                     "字幕窗大小",
@@ -862,19 +996,46 @@ struct ContentView: View {
                 .frame(width: 170)
             }
             rowDivider
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    settingLabel(
+                        "小窗背景透明度",
+                        "往左更透、少挡直播画面；往右更实、字更清楚。拖动立刻生效。"
+                    )
+                    Spacer()
+                    Text("\(Int((pip.backgroundOpacity * 100).rounded()))%")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                HStack(spacing: 10) {
+                    Text("透")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                    Slider(value: $pip.backgroundOpacity, in: 0.35...1)
+                    Text("不透")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+            rowDivider
+            HStack {
+                settingLabel("评论显示条数", "屏幕评论区显示几条；主播说话不受影响")
+                Spacer()
+                Picker("评论显示条数", selection: $pip.commentLineLimit) {
+                    Text("1条").tag(1)
+                    Text("2条").tag(2)
+                    Text("3条").tag(3)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+            }
+            rowDivider
             Toggle(isOn: $pip.bilingual) {
-                settingLabel("双语字幕", "原文在上、中文在下；关掉只显示中文")
+                settingLabel("原文+中文", "打开：原文在上、中文在下；关掉只看中文，原文区隐藏")
             }
             rowDivider
             Toggle(isOn: $autoOpenTikTok) {
                 settingLabel("自动打开 TikTok", "点开始共享后，字幕窗飘出并自动跳到 TikTok")
-            }
-            rowDivider
-            Toggle(isOn: $screenTextEnabled) {
-                settingLabel(
-                    "屏幕文字翻译（默认开）",
-                    "自动读评论、标题翻成中文，显示在「屏幕评论」区，和主播说的话分开。画面只在这台手机里识别，不存、不上传。"
-                )
             }
             rowDivider
             Toggle(isOn: $blockMusicEnabled) {
@@ -943,7 +1104,7 @@ struct ContentView: View {
                     : "现在是手动模式，点上面自动识别按钮恢复自动"
             ),
             CheckItem(
-                title: "屏幕文字翻译（评论/标题）",
+                title: "屏幕评论翻译（评论/标题）",
                 ok: screenTextEnabled
                     && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty),
                 hint: screenTextEnabled
@@ -1142,12 +1303,19 @@ struct PiPSourceView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
-        view.backgroundColor = UIColor(red: 0.055, green: 0.055, blue: 0.065, alpha: 1)
+        view.backgroundColor = UIColor(
+            red: 0.055, green: 0.055, blue: 0.065,
+            alpha: CGFloat(pip.backgroundOpacity)
+        )
         pip.attach(to: view)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        uiView.backgroundColor = UIColor(
+            red: 0.055, green: 0.055, blue: 0.065,
+            alpha: CGFloat(pip.backgroundOpacity)
+        )
         pip.layout(in: uiView)
     }
 }
