@@ -11,6 +11,7 @@ name: iOS unsigned build
     paths:
       - "**.swift"
       - "**.pbxproj"
+      - "**.xcscheme"
       - "**.plist"
       - "**.entitlements"
       - ".github/workflows/ios-build.yml"
