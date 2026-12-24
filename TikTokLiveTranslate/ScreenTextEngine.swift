@@ -43,7 +43,8 @@ final class ScreenTextEngine: ObservableObject {
     /// 连续有帧但读不到字的次数，判断黑屏/无字用。
     private var emptyFrameStreak = 0
     /// 评论区稳定显示：新评论译好才整批替换，旧评论先留着；
-    /// 两批间隔随设置「翻译速度」联动（与主播说话同一滑杆）：
+    /// 两批间隔随设置「翻译速度」滑杆联动（2.9 起滑杆只管显示节奏：
+    /// 字幕保留时长 + 评论换批间隔，不再拖慢主播送翻）：
     /// 慢端约 1.56 秒（评论保留久一点再换批），默认 0.54 处
     /// 0.8 秒（2.7 现行为），快端 0.15 秒（评论跟得紧）。
     /// 期间只保留最新一批，防整区闪烁；拖动滑杆立刻生效。
@@ -358,16 +359,24 @@ final class ScreenTextEngine: ObservableObject {
             var slots: [String?] = fresh.map {
                 self.translationCache[Self.fingerprint(of: $0)]
             }
-            await withTaskGroup(of: (Int, String).self) { group in
-                for (index, line) in fresh.enumerated() where slots[index] == nil {
-                    group.addTask { @MainActor [weak self] in
-                        guard let self else { return (index, line) }
-                        return (index, await self.translateLine(line))
+            // 最多 2 条并行：评论是副线，4 路齐发会和主播翻译
+            // 抢系统翻译服务，主播中文被拖超时空白（真机）。
+            let pending = fresh.enumerated().filter { slots[$0.offset] == nil }
+            var cursor = 0
+            while cursor < pending.count {
+                let batch = Array(pending[cursor..<min(cursor + 2, pending.count)])
+                cursor += batch.count
+                await withTaskGroup(of: (Int, String).self) { group in
+                    for (index, line) in batch {
+                        group.addTask { @MainActor [weak self] in
+                            guard let self else { return (index, line) }
+                            return (index, await self.translateLine(line))
+                        }
                     }
-                }
-                for await (index, translated) in group {
-                    slots[index] = translated
-                    self.translationCache[Self.fingerprint(of: fresh[index])] = translated
+                    for await (index, translated) in group {
+                        slots[index] = translated
+                        self.translationCache[Self.fingerprint(of: fresh[index])] = translated
+                    }
                 }
             }
             let translatedBatch = slots.map { $0 ?? "" }
@@ -435,17 +444,73 @@ final class ScreenTextEngine: ObservableObject {
     private func translateLine(_ line: String) async -> String {
         let code = Self.detectLanguageCode(of: line)
         guard code != "zh" else { return line }
-        do {
-            let session = TranslationSession(
-                installedSource: Locale.Language(identifier: code),
-                target: Locale.Language(identifier: "zh-Hans")
-            )
-            let response = try await session.translate(line)
-            return response.targetText
-        } catch {
-            // 语言包没就绪先显示原文，不白屏。
-            setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
-            return line
+        // 三级兜底同主播翻译：判定语言 -> 自动检测 -> 英文。
+        // 阿尔巴尼亚语等未覆盖语言判定会给出 sq 等真实码，
+        // 系统支持就直译，不支持再退英文，最后显示原文不白屏。
+        var codes: [String] = [code]
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(line)
+        if var detected = recognizer.dominantLanguage?.rawValue {
+            if detected == "tl" { detected = "fil" }
+            detected = String(detected.split(separator: "-").first
+                              ?? Substring(detected))
+            if !detected.hasPrefix("zh"), !codes.contains(detected) {
+                codes.append(detected)
+            }
+        }
+        if !codes.contains("en") { codes.append("en") }
+        for attempt in codes {
+            if let translated = try? await Self.translateOnce(
+                line, sourceCode: attempt, timeout: 4) {
+                return translated
+            }
+        }
+        setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
+        return line
+    }
+
+    /// 一次评论翻译：全新 session + 4 秒超时竞速（不取消 session），
+    /// 防评论翻译卡死占着通道拖主播翻译。
+    private nonisolated static func translateOnce(
+        _ text: String, sourceCode: String, timeout: TimeInterval
+    ) async throws -> String {
+        let session = TranslationSession(
+            installedSource: Locale.Language(identifier: sourceCode),
+            target: Locale.Language(identifier: "zh-Hans")
+        )
+        return try await withCheckedThrowingContinuation { continuation in
+            let box = CommentResumeOnce(continuation)
+            Task {
+                do {
+                    let response = try await session.translate(text)
+                    box.resume(returning: response.targetText)
+                } catch {
+                    box.resume(throwing: error)
+                }
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(timeout * 1_000_000_000))
+                box.resume(throwing: CommentTimeoutError())
+            }
+        }
+    }
+
+    private struct CommentTimeoutError: Error {}
+
+    private final class CommentResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<String, Error>?
+        init(_ continuation: CheckedContinuation<String, Error>) {
+            self.continuation = continuation
+        }
+        func resume(returning value: String) {
+            lock.lock(); let cont = continuation; continuation = nil; lock.unlock()
+            cont?.resume(returning: value)
+        }
+        func resume(throwing error: Error) {
+            lock.lock(); let cont = continuation; continuation = nil; lock.unlock()
+            cont?.resume(throwing: error)
         }
     }
 
@@ -528,7 +593,15 @@ final class ScreenTextEngine: ObservableObject {
         case .khmer: return "km"
         case .lao: return "lo"
         case .simplifiedChinese, .traditionalChinese: return "zh"
-        default: return "en"
+        default:
+            // 阿尔巴尼亚语 sq 等未单列语言保留真实码直译，
+            // 系统不支持时 translateLine 会退英文兜底。
+            if let raw = recognizer.dominantLanguage?.rawValue,
+               !raw.hasPrefix("zh") {
+                return String(raw.split(separator: "-").first
+                              ?? Substring(raw))
+            }
+            return "en"
         }
     }
 }

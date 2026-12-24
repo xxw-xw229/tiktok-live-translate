@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import NaturalLanguage
 import SoundAnalysis
 import Speech
 import Translation
@@ -335,7 +336,7 @@ final class TranscriptionEngine: ObservableObject {
         UserDefaults.standard.object(forKey: "settings.narrateComments")
             as? Bool ?? false
     /// 朗读语速（系统语音速率，默认 0.5），设置滑杆调节。
-    /// 实际读速还会随翻译速度滑杆小幅联动：快端跟紧一点。
+    /// 2.9 起不再随翻译速度滑杆联动，朗读不挂钩翻译路径。
     @Published var narrationRate: Double = min(0.65, max(0.35,
         UserDefaults.standard.object(forKey: "settings.narrationRate")
             as? Double ?? 0.5)) {
@@ -361,19 +362,20 @@ final class TranscriptionEngine: ObservableObject {
             UserDefaults.standard.set(value, forKey: key)
         }
     }
-    /// 实际朗读速率：基础语速 + 翻译速度联动（±约 0.05）。
+    /// 实际朗读速率就是语速滑杆本身，不再联动其他设置。
     private var effectiveNarrationRate: Float {
-        Float(narrationRate + (translationSpeed - 0.54) * 0.1)
+        Float(narrationRate)
     }
     /// 是否自动识别语言，默认开（全自动不用手动）。
     @Published private(set) var isAutoMode: Bool =
         UserDefaults.standard.object(forKey: "settings.autoLanguage") as? Bool ?? true
     /// 翻译速度 0（慢·稳）~1（快·跟得紧），设置滑杆调节，持久保存。
-    /// 默认 0.54 对应 2.7 现行为：译文最短显示 0.55 秒、半句立刻送翻。
-    /// 往慢：译文保留更久（最长 1.2 秒）再换，半句等约 0.6 秒、
-    /// 句子更完整再送翻，更稳更准；往快：最短显示降到 0，
-    /// 下一句译文到了立刻换。任何速度都不中间清成空白，
-    /// 始终保留当前一句、下一句接上再换。拖动立刻生效。
+    /// 2.9 退回 2.6 翻译核心：送翻永远立刻走，这个滑杆不再
+    /// 控制送翻延迟、不节流、不冷却，也不拖慢译文上屏。
+    /// 它只管两件显示节奏的事（不是假滑杆）：
+    /// 1. 主播停顿后字幕保留多久才清空（见 subtitleRetentionSeconds）；
+    /// 2. 屏幕评论两批之间隔多久换批（ScreenTextEngine 读同一键）。
+    /// 任何位置都不中间清成空白：保留当前一句，下一句接上再换。
     @Published var translationSpeed: Double = min(1, max(0,
         UserDefaults.standard.object(forKey: "settings.translationSpeed")
             as? Double ?? 0.54)) {
@@ -385,10 +387,6 @@ final class TranscriptionEngine: ObservableObject {
             }
             scheduleSettingsPersist(key: "settings.translationSpeed",
                                     value: clamped)
-            // 拖到快端：攒着等送翻的半句立刻送出，不干等。
-            if translationSendDelaySeconds <= 0.05 {
-                flushPendingSendTranslation()
-            }
         }
     }
     /// 当前速度档位中文，设置滑杆旁显示。
@@ -399,10 +397,12 @@ final class TranscriptionEngine: ObservableObject {
         default: return "快"
         }
     }
-    /// 半句送翻等待：慢端等句子更完整再翻（约 0.6 秒），
-    /// 默认位置及往快为 0，半句立刻送翻，保持现速度不降。
-    private var translationSendDelaySeconds: TimeInterval {
-        max(0, (0.54 - translationSpeed)) * 1.1
+    /// 主播停说话后字幕保留时长，随滑杆联动：慢端约 6.4 秒
+    /// （留着慢慢看），默认 0.54 处约 4 秒（原行为），快端 2 秒
+    /// （清得快）。只影响停顿后的清空，不拖慢新句上屏：
+    /// 主播一开口新译文立刻替换旧句。
+    private var subtitleRetentionSeconds: TimeInterval {
+        2 + 4.35 * (1 - translationSpeed)
     }
 
     /// 手动兜底语言：自动探不出时回退到它，手动模式直接用它。
@@ -437,21 +437,6 @@ final class TranscriptionEngine: ObservableObject {
     /// 当前屏幕上译文对应的原文。换新句时旧译文先留着，
     /// 新译文到了才替换，绝不先清成空白（2.6 真机闪烁主因）。
     private var displayedTranslationSource = ""
-    /// 译文最短显示时长，随翻译速度滑杆联动：慢端 1.2 秒
-    /// （保留久、稳），默认 0.54 处 0.55 秒（2.7 现行为），
-    /// 快端 0 秒（下一句到了立刻换）。期间只保留最新一句排队。
-    private var minTranslationDisplaySeconds: TimeInterval {
-        1.2 * (1 - translationSpeed)
-    }
-    /// 慢速时攒着等送翻的最新半句（只留最新，旧的丢弃，
-    /// 不取消任何在途翻译）。
-    private var pendingSendTranslation: (text: String,
-                                         language: SourceLanguage,
-                                         recordHistory: Bool)?
-    private var pendingSendTask: Task<Void, Never>?
-    private var lastTranslationDisplayAt = Date.distantPast
-    private var pendingDisplayTranslation: (source: String, translated: String, isFinal: Bool)?
-    private var pendingDisplayTask: Task<Void, Never>?
     /// 翻译单飞队列：在途只跑一句，期间来的新半句只留最新一句排队，
     /// 在途完成立刻翻排队句。绝不取消在途翻译——2.3 起每来新半句
     /// 就取消旧任务、还复用同一个 session，苹果 TranslationError
@@ -463,6 +448,25 @@ final class TranscriptionEngine: ObservableObject {
     private var translationCache: [String: String] = [:]
     /// 最后一次翻译失败原因，诊断区显示，不许永远卡「翻译中…」。
     @Published private(set) var lastTranslationError = ""
+    /// 连续翻译失败次数：连败说明锁定语言/语言包大概率错了，
+    /// 到阈值自动解锁重探，不死锁在错语言上无限空白。
+    private var consecutiveTranslationFailures = 0
+    private var lastLanguageResetAt = Date.distantPast
+    /// 中文区小字提示：连续失败且中文还空着时给一句原因，
+    /// 不许无限空白无声；译文一到立刻清掉。不是占位字，
+    /// 只在真失败连败时出现。
+    @Published private(set) var translationHintText = ""
+    /// 主播翻译诊断一行：设置检查里可见，含锁定语言和连败次数。
+    @Published private(set) var translationDiagnosticText = "主播翻译：还没翻过"
+    /// 翻译任务代次：看门狗强清卡死在途后，旧任务晚到结果作废，
+    /// 不许它把新在途标记清掉。
+    private var translationGeneration = 0
+    /// 背景音乐屏蔽开始时间：屏蔽太久强制放行一轮，
+    /// 防误判把主播说话一直挡在外面不抓。
+    private var musicShieldedSince: Date?
+    /// 识别停滞看门狗上次重启时间，防连环重启。
+    private var lastRecognitionWatchdogAt = Date.distantPast
+    private var lanesEmptySince: Date?
     /// 电平/心跳文案发布限频：音频泵 20ms 一泵，但界面重绘不用这么密。
     private var lastLevelPublishAt = Date.distantPast
     private var lastHeartbeatPublishAt = Date.distantPast
@@ -517,8 +521,8 @@ final class TranscriptionEngine: ObservableObject {
     // （真机截图一长串英文不清掉）。显示和翻译只用当前这一句。
     /// 主播停顿这么久再开口，旧句清掉、新句单独显示。
     private let pauseSegmentSeconds: TimeInterval = 1.2
-    /// 主播停说话这么久，字幕窗原文+中文自动清空，不挂旧话。
-    private let silenceClearSeconds: TimeInterval = 4.0
+    /// 主播停说话后字幕保留时长见 subtitleRetentionSeconds
+    /// （滑杆控制，默认约 4 秒），到点原文+中文自动清空。
     /// 单句显示上限（英文字符；中日韩泰等无空格文字用更小上限）。
     private let maxSentenceChars = 80
     private let maxSentenceCharsNoSpace = 48
@@ -546,13 +550,6 @@ final class TranscriptionEngine: ObservableObject {
     private var translateInFlightSource: String?
     private var translateInFlightSince = Date.distantPast
     private var lastTranslateAttemptAt = Date.distantPast
-    /// 上次翻译失败的句子和时间：同一句失败后冷却 3 秒再重试，
-    /// 防快端半句连发把失败句反复送翻、session  churn 积压。
-    private var lastFailedSource = ""
-    private var lastFailedAt = Date.distantPast
-    /// 快端送翻节流下限：两次开翻至少隔 0.12 秒，
-    /// 期间只留最新一句，过期半句直接丢弃不排队积压。
-    private var queuedTranslateTask: Task<Void, Never>?
     /// 当前显示句的语言，看门狗补翻用。
     private var displayedLanguage: SourceLanguage = .fallback
 
@@ -630,7 +627,7 @@ final class TranscriptionEngine: ObservableObject {
         }
     }
 
-    /// 开/关主播说话翻译。关掉立刻清掉待翻/排队/待显示译文，
+    /// 开/关主播说话翻译。关掉立刻清掉排队待翻句，
     /// 原文继续识别显示；打开时立刻补翻当前句，不用重启。
     func setSpeechTranslationEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled,
@@ -640,12 +637,6 @@ final class TranscriptionEngine: ObservableObject {
         if !enabled {
             narrator.stop(.speech)
             queuedTranslate = nil
-            pendingSendTranslation = nil
-            pendingSendTask?.cancel()
-            pendingSendTask = nil
-            pendingDisplayTranslation = nil
-            pendingDisplayTask?.cancel()
-            pendingDisplayTask = nil
             lastTranslatedSource = ""
             displayedTranslationSource = ""
             translatedText = "主播说话翻译已关闭"
@@ -692,7 +683,13 @@ final class TranscriptionEngine: ObservableObject {
     /// 只读最新一条、不跟主播抢声（见 ChineseNarrator）。
     func narrateComments(lines: [String]) {
         guard commentNarrationEnabled, isRunning else { return }
-        narrator.speakComment(lines: lines, rate: effectiveNarrationRate)
+        // 朗读异步触发：不占界面更新这一拍，绝不拖字幕上屏。
+        let rate = effectiveNarrationRate
+        Task { @MainActor [weak self] in
+            guard let self, self.commentNarrationEnabled,
+                  self.isRunning else { return }
+            self.narrator.speakComment(lines: lines, rate: rate)
+        }
     }
 
     /// 当前朗读声音（名字+品质），设置里显示。
@@ -766,12 +763,6 @@ final class TranscriptionEngine: ObservableObject {
         pendingSamples = []
         queuedTranslate = nil
         translateInFlightSource = nil
-        pendingSendTranslation = nil
-        pendingSendTask?.cancel()
-        pendingSendTask = nil
-        pendingDisplayTranslation = nil
-        pendingDisplayTask?.cancel()
-        pendingDisplayTask = nil
         audioLevel = 0
         recognitionStateText = "识别已停止"
         statusText = "已停止"
@@ -818,15 +809,16 @@ final class TranscriptionEngine: ObservableObject {
             checkRelockIfNeeded()
             checkSentenceTiming()
             checkTranslationWatchdog()
+            checkRecognitionWatchdog()
         }
         guard let ring else { return }
         var samples = ring.readAvailable()
-        // 主线程卡过一拍时环里会积压旧声音：积压超过 0.5 秒就
-        // 丢旧留新（只喂最后 0.25 秒），否则识别延迟越攒越大，
-        // 字幕永远落后主播好几秒。
-        if samples.count > 8_000 {
+        // 主线程卡过一拍时环里会积压旧声音：积压超过 1.5 秒才
+        // 丢旧留新（保留最后 0.5 秒给识别上下文）。旧阈值 0.5 秒
+        // 太狠，界面一卡就把主播的话丢光、原文停更。
+        if samples.count > 24_000 {
             ring.skipToLatest()
-            samples = Array(samples.suffix(4_000))
+            samples = Array(samples.suffix(8_000))
         }
         if samples.isEmpty {
             // 旧版这里每泵（50 次/秒）都给 @Published 赋值，
@@ -1121,6 +1113,7 @@ final class TranscriptionEngine: ObservableObject {
     private func setMusicShielded(_ shielded: Bool) {
         guard shielded != isMusicShielded else { return }
         isMusicShielded = shielded
+        musicShieldedSince = shielded ? Date() : nil
         if shielded {
             narrator.stop(.speech)
             // 屏蔽期间排队的待翻句作废，免得解除后翻出歌词。
@@ -1581,8 +1574,8 @@ final class TranscriptionEngine: ObservableObject {
         guard isRunning, !isMusicShielded,
               !lastFullRecognizedText.isEmpty else { return }
         let silence = Date().timeIntervalSince(lastTextChangeAt)
-        if silence >= silenceClearSeconds {
-            // 停说话约 4 秒：原文+中文自动清空（窗里显示淡字
+        if silence >= subtitleRetentionSeconds {
+            // 停说话超过保留时长（默认约 4 秒）：原文+中文自动清空（窗里显示淡字
             // 「正在听…」），评论区不受影响。在途翻译作废，
             // 免得清空后旧译文又冒出来。
             guard !originalText.isEmpty
@@ -1598,13 +1591,8 @@ final class TranscriptionEngine: ObservableObject {
                 ? "" : "主播说话翻译已关闭"
             lastTranslatedSource = ""
             displayedTranslationSource = ""
-            pendingDisplayTranslation = nil
-            pendingDisplayTask?.cancel()
-            pendingDisplayTask = nil
-            pendingSendTranslation = nil
-            pendingSendTask?.cancel()
-            pendingSendTask = nil
             queuedTranslate = nil
+            translationHintText = ""
             // 在途翻译不取消（取消会毒化 session），回来后因
             // 原文已清空会被判过期丢弃，不盖「正在听…」。
             publishSubtitle()
@@ -1621,18 +1609,76 @@ final class TranscriptionEngine: ObservableObject {
     /// 翻译看门狗（10Hz 检查）：原文还在、中文空着、没在途也没
     /// 排队，就补翻当前句。单飞队列正常时很少触发，只兜底。
     private func checkTranslationWatchdog() {
+        // 在途卡死兜底：超时竞速正常 6 秒一轮、最多三轮兜底，
+        // 超过 25 秒还没回来就是真卡死，强清标记立刻重翻当前句。
+        if let inFlight = translateInFlightSource,
+           Date().timeIntervalSince(translateInFlightSince) > 25 {
+            translationGeneration += 1
+            translateInFlightSource = nil
+            queuedTranslate = nil
+            lastTranslationError = "翻译失败：在途卡死已强清（\(inFlight.prefix(20))…）"
+            if isRunning, speechTranslationEnabled, !originalText.isEmpty {
+                requestTranslation(originalText, isFinal: false,
+                                   language: displayedLanguage,
+                                   recordHistory: false)
+            }
+            return
+        }
         guard isRunning, speechTranslationEnabled, !isMusicShielded,
               !originalText.isEmpty,
               translatedText.isEmpty || displayedTranslationSource != originalText,
               translateInFlightSource == nil, queuedTranslate == nil,
-              pendingDisplayTranslation == nil,
-              pendingSendTranslation == nil,
-              Date().timeIntervalSince(lastTranslateAttemptAt) >= 0.5,
-              // 刚失败过先冷却 3 秒再补翻，防失败通道被看门狗打满。
-              Date().timeIntervalSince(lastFailedAt) >= 3
+              // 只留一个极短的防打满间隔：失败后约半秒内自动重试，
+              // 没有 3 秒冷却；主播说新话走识别回调立刻送翻，
+              // 不经过这里、不用等。
+              Date().timeIntervalSince(lastTranslateAttemptAt) >= 0.5
         else { return }
         requestTranslation(originalText, isFinal: false,
                            language: displayedLanguage, recordHistory: false)
+    }
+
+    /// 识别停滞看门狗（10Hz 检查，动作有冷却）：
+    /// - 通道全没了/全是死请求超过 2.5 秒：立刻重建；
+    /// - 共享有声音、主播在说，但原文 9 秒没更新：识别器
+    ///   大概率死了（任务上限/静默结束没回调），自动重启，
+    ///   重启间隙音频攒着不丢；
+    /// - 背景音乐屏蔽超过 20 秒：强制放行一轮重新判定，
+    ///   防误判一直不抓主播说话（纯音乐会很快重新屏蔽）。
+    private func checkRecognitionWatchdog() {
+        guard isRunning else { return }
+        let now = Date()
+        if isMusicShielded, let since = musicShieldedSince,
+           now.timeIntervalSince(since) > 20 {
+            musicCandidateWindows = 0
+            setMusicShielded(false)
+            recognitionStateText = "屏蔽太久，已放行重新判定"
+        }
+        let hasLiveLane = lanes.contains { $0.request != nil && !$0.dead }
+        if !hasLiveLane {
+            if lanesEmptySince == nil { lanesEmptySince = now }
+            if let since = lanesEmptySince,
+               now.timeIntervalSince(since) > 2.5,
+               now.timeIntervalSince(lastRecognitionWatchdogAt) > 5 {
+                lastRecognitionWatchdogAt = now
+                lanesEmptySince = nil
+                recognitionStateText = "识别通道没了，自动重建"
+                restartRecognition()
+            }
+            return
+        }
+        lanesEmptySince = nil
+        guard !isMusicShielded, isBroadcastRunning,
+              let audibleAt = lastAudibleAt,
+              now.timeIntervalSince(audibleAt) < 3,
+              now.timeIntervalSince(lastTextChangeAt) > 9,
+              now.timeIntervalSince(recognitionStartedAt) > 9,
+              now.timeIntervalSince(lastRecognitionWatchdogAt) > 10
+        else { return }
+        lastRecognitionWatchdogAt = now
+        // 重置计时，重启后给新识别器一个完整窗口再判定。
+        lastTextChangeAt = now
+        recognitionStateText = "原文停更，自动重启识别"
+        restartRecognition()
     }
 
     /// 从累积全文切出当前句：先去掉停顿基线之前的旧句，
@@ -1796,114 +1842,47 @@ final class TranscriptionEngine: ObservableObject {
         if nextRecognitionState != recognitionStateText {
             recognitionStateText = nextRecognitionState
         }
-        // 半句送翻节奏随翻译速度：默认/快端立刻送翻；
-        // 慢端等句子更完整再翻（只留最新半句，定稿立刻送）。
-        // 单飞队列保证同一时刻只翻一句，绝不取消在途翻译——
-        // 取消在途翻译正是中文不落地的根因。
+        // 2.9 退回 2.6：半句一出立刻送翻，不等滑杆、不攒句。
+        // 单飞队列保证同一时刻只翻一句、期间只留最新一句排队，
+        // 绝不取消在途翻译——取消在途翻译正是中文不落地的根因。
         if sentence == displayedTranslationSource, !translatedText.isEmpty {
             return
         }
         // 主播翻译关掉时只保留原文，不送翻、不排队。
         guard speechTranslationEnabled else { return }
-        let delay = translationSendDelaySeconds
-        if isFinal || delay <= 0.05 {
-            pendingSendTranslation = nil
-            pendingSendTask?.cancel()
-            pendingSendTask = nil
-            requestTranslation(sentence, isFinal: isFinal,
-                               language: language,
-                               recordHistory: recordHistory)
-            return
-        }
-        pendingSendTranslation = (sentence, language, recordHistory)
-        pendingSendTask?.cancel()
-        pendingSendTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            self.pendingSendTask = nil
-            self.flushPendingSendTranslation()
-        }
+        requestTranslation(sentence, isFinal: isFinal,
+                           language: language,
+                           recordHistory: recordHistory)
     }
 
-    /// 把慢速时攒着的最新半句送翻（到点或拖到快端时调用）。
-    private func flushPendingSendTranslation() {
-        guard let pending = pendingSendTranslation else { return }
-        pendingSendTranslation = nil
-        pendingSendTask?.cancel()
-        pendingSendTask = nil
-        guard isRunning, speechTranslationEnabled, !isMusicShielded,
-              pending.text == originalText else { return }
-        requestTranslation(pending.text, isFinal: false,
-                           language: pending.language,
-                           recordHistory: pending.recordHistory)
-    }
-
-    /// 译文上屏稳定器：当前译文还没显示满最短时长时，
-    /// 新译文只留最新一句排队，到点直接替换；中间不清空。
-    /// 第一句/当前为空立刻上屏，不增加首字延迟。
+    /// 译文上屏（2.9 退回 2.6）：新译文一到立刻替换当前一句，
+    /// 没有最短显示稳定器、没有额外等待。防闪靠的是「保留当前
+    /// 一句、下一句接上再换」：换句时绝不先清成空白，旧译文
+    /// 一直留到新译文到达这一刻才被换掉。
     private func showTranslation(source: String, translated: String, isFinal: Bool = false) {
         guard translated != translatedText || source != displayedTranslationSource else {
-            pendingDisplayTranslation = nil
             return
         }
-        let elapsed = Date().timeIntervalSince(lastTranslationDisplayAt)
-        // 用户定版：保留当前一句，下一句译文到了立刻换。
-        // 只有同一句的半句修正才受最短显示时长约束防闪；
-        // 真正的新一句（与当前显示原文互不为前缀）不等待。
+        // 朗读只读真正的新句或定稿句：半句修正不反复读，
+        // 同一句去重在朗读器里。开关关着什么都不读。
         let isNextSentence = displayedTranslationSource.isEmpty
             || (!source.hasPrefix(displayedTranslationSource)
                 && !displayedTranslationSource.hasPrefix(source))
-        // 朗读只读真正的新句或定稿句：半句修正不反复读，
-        // 同一句去重在朗读器里。开关关着什么都不读。
         let shouldNarrate = speechNarrationEnabled
             && speechTranslationEnabled && !isMusicShielded
             && (isNextSentence || isFinal)
-        if translatedText.isEmpty || isNextSentence
-            || elapsed >= minTranslationDisplaySeconds {
-            pendingDisplayTranslation = nil
-            pendingDisplayTask?.cancel()
-            pendingDisplayTask = nil
-            translatedText = translated
-            displayedTranslationSource = source
-            lastTranslationDisplayAt = Date()
-            publishSubtitle()
-            if shouldNarrate {
-                narrator.speakSpeech(translated, rate: effectiveNarrationRate)
-            }
-            return
-        }
-        pendingDisplayTranslation = (source, translated, isFinal)
-        guard pendingDisplayTask == nil else { return }
-        let wait = minTranslationDisplaySeconds - elapsed
-        pendingDisplayTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            self.pendingDisplayTask = nil
-            guard let pending = self.pendingDisplayTranslation,
-                  self.isRunning, self.speechTranslationEnabled,
-                  !self.isMusicShielded,
-                  !self.originalText.isEmpty else {
-                self.pendingDisplayTranslation = nil
-                return
-            }
-            self.pendingDisplayTranslation = nil
-            self.translatedText = pending.translated
-            self.displayedTranslationSource = pending.source
-            self.lastTranslationDisplayAt = Date()
-            self.publishSubtitle()
-            if pending.isFinal, self.speechNarrationEnabled,
-               self.speechTranslationEnabled, !self.isMusicShielded {
-                self.narrator.speakSpeech(pending.translated,
-                                          rate: self.effectiveNarrationRate)
-            }
-            // 显示的仍落后于当前原文且没人在翻时，立刻补翻最新句。
-            if self.displayedTranslationSource != self.originalText,
-               self.translateInFlightSource == nil,
-               self.queuedTranslate == nil {
-                self.requestTranslation(self.originalText, isFinal: false,
-                                        language: self.displayedLanguage,
-                                        recordHistory: false)
+        translatedText = translated
+        displayedTranslationSource = source
+        publishSubtitle()
+        if shouldNarrate {
+            // 朗读异步触发：先上屏，下一拍再读，朗读的文本清理/
+            // 选音再慢也不拖字幕。触发时再核一遍开关状态。
+            let rate = effectiveNarrationRate
+            Task { @MainActor [weak self] in
+                guard let self, self.speechNarrationEnabled,
+                      self.speechTranslationEnabled,
+                      !self.isMusicShielded else { return }
+                self.narrator.speakSpeech(translated, rate: rate)
             }
         }
     }
@@ -1932,50 +1911,14 @@ final class TranscriptionEngine: ObservableObject {
             }
             return
         }
-        // 同一句刚失败过：冷却期内不重送（看门狗冷却后会补翻，
-        // 主播说新话也会自然送新句），防失败句被半句连发反复送。
-        if !isFinal, text == lastFailedSource,
-           Date().timeIntervalSince(lastFailedAt) < 3 {
-            return
-        }
+        // 2.9 退回 2.6：无失败冷却、无送翻节流。空闲立刻开翻；
+        // 在途时只留最新一句排队，在途一完成立刻翻它。
         guard translateInFlightSource == nil else {
             queuedTranslate = (text, language, isFinal, recordHistory)
             return
         }
-        // 快端节流：距上次开翻太近就只留最新一句稍后开翻，
-        // 不让半句连发把翻译通道打满。定稿句不等。
-        let sinceLastStart = Date().timeIntervalSince(lastTranslateAttemptAt)
-        if !isFinal, sinceLastStart < 0.12 {
-            queuedTranslate = (text, language, isFinal, recordHistory)
-            scheduleQueuedTranslation(after: 0.12 - sinceLastStart)
-            return
-        }
         startTranslation(text, isFinal: isFinal,
                          language: language, recordHistory: recordHistory)
-    }
-
-    /// 节流排队句到点开翻（只翻最新一句，过期丢弃）。
-    private func scheduleQueuedTranslation(after delay: TimeInterval) {
-        guard queuedTranslateTask == nil else { return }
-        queuedTranslateTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(max(0.01, delay) * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            self.queuedTranslateTask = nil
-            guard self.translateInFlightSource == nil,
-                  let queued = self.queuedTranslate else { return }
-            self.queuedTranslate = nil
-            // 排队句已被更新的原文超过就不翻了，直接翻当前原文。
-            if queued.text == self.originalText {
-                self.startTranslation(queued.text, isFinal: queued.isFinal,
-                                      language: queued.language,
-                                      recordHistory: queued.recordHistory)
-            } else if !self.originalText.isEmpty {
-                self.requestTranslation(self.originalText, isFinal: false,
-                                        language: self.displayedLanguage,
-                                        recordHistory: false)
-            }
-        }
     }
 
     private func startTranslation(
@@ -1988,16 +1931,33 @@ final class TranscriptionEngine: ObservableObject {
         translateInFlightSince = Date()
         lastTranslateAttemptAt = Date()
         lastTranslatedSource = text
+        translationGeneration += 1
+        let generation = translationGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
             var lastError: Error?
-            // 最多两轮：每轮全新 session（取消过的 session 不能再用，
-            // 见 TranslationError.alreadyCancelled），超时/失败换新重试。
-            for _ in 0..<2 {
+            var gaveUpForNewer = false
+            // 三级兜底（真机：识别出英文/法文原文、中文完全空白，
+            // 评论却偶尔能译——指定源语言那条路失败了）：
+            // 1. 锁定/暂定语言；2. 系统自动检测原文语言
+            //    （NLLanguageRecognizer，等价 source=nil 的判定，
+            //    installedSource 初始化不接受 nil 源）；
+            // 3. 英文。每级全新 session，绝不取消、绝不复用。
+            // 语言包没下载/配对不支持会立刻失败，兜底马上接上；
+            // 超时才等满时限，且有更新排队句就让位不堵最新字幕。
+            var codes: [String] = [language.translationCode]
+            if let detected = Self.detectedTranslationCode(of: text),
+               !codes.contains(detected) {
+                codes.append(detected)
+            }
+            if !codes.contains("en") { codes.append("en") }
+            for (index, code) in codes.enumerated() {
                 do {
                     let translated = try await Self.translateOnce(
-                        text, sourceCode: language.translationCode,
-                        timeout: self.translateTimeoutSeconds)
+                        text, sourceCode: code,
+                        timeout: index == 0
+                            ? self.translateTimeoutSeconds : 4)
+                    guard generation == self.translationGeneration else { return }
                     self.finishTranslation(
                         text: text, translated: translated, error: nil,
                         language: language, isFinal: isFinal,
@@ -2005,19 +1965,34 @@ final class TranscriptionEngine: ObservableObject {
                     return
                 } catch {
                     lastError = error
-                    // 已有更新的排队句：旧句不重试了，立刻让位翻新句，
-                    // 防超时重试把最新字幕堵在后面。
                     if let queued = self.queuedTranslate,
                        queued.text != text {
+                        gaveUpForNewer = true
                         break
                     }
                 }
             }
+            guard generation == self.translationGeneration else { return }
             self.finishTranslation(
                 text: text, translated: nil, error: lastError,
                 language: language, isFinal: isFinal,
-                recordHistory: recordHistory)
+                recordHistory: recordHistory,
+                countFailure: !gaveUpForNewer)
         }
+    }
+
+    /// 自动检测原文语言码（兜底用）：判不出或判成中文返回 nil。
+    private static func detectedTranslationCode(of text: String) -> String? {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        guard var code = recognizer.dominantLanguage?.rawValue else {
+            return nil
+        }
+        if code == "tl" { code = "fil" }
+        if code.hasPrefix("zh") { return nil }
+        // 只保留语言主码（en-US -> en），Translation 按语言配对。
+        code = String(code.split(separator: "-").first ?? Substring(code))
+        return code.isEmpty ? nil : code
     }
 
     private func finishTranslation(
@@ -2026,7 +2001,8 @@ final class TranscriptionEngine: ObservableObject {
         error: Error?,
         language: SourceLanguage,
         isFinal: Bool,
-        recordHistory: Bool
+        recordHistory: Bool,
+        countFailure: Bool = true
     ) {
         translateInFlightSource = nil
         // 翻译途中用户关掉主播翻译：结果直接丢弃，不盖关闭提示，
@@ -2046,6 +2022,10 @@ final class TranscriptionEngine: ObservableObject {
             if translationCache.count > 200 { translationCache.removeAll() }
             translationCache["\(language.translationCode)|\(text)"] = translated
             lastTranslationError = ""
+            consecutiveTranslationFailures = 0
+            translationHintText = ""
+            translationDiagnosticText =
+                "主播翻译正常（\(language.displayName)→中文）"
             // 缓存命中已把更新的译文上屏时，旧在途结果不许盖回去。
             if stillRelevant,
                text == originalText || lastTranslatedSource == text
@@ -2056,16 +2036,39 @@ final class TranscriptionEngine: ObservableObject {
                 }
                 publishSubtitle()
             }
-        } else if stillRelevant {
+        } else if stillRelevant, countFailure {
             // 失败绝不把失败文案当大字译文上屏（真机：
             // 「翻译失败：超时」顶掉中文大字）。保留上一句中文，
             // 没上一句就留空，原因只进诊断/检查小字，自动重试。
             let reason = Self.translationErrorText(error)
-            lastTranslationError = reason
+            consecutiveTranslationFailures += 1
+            let lockDesc = isAutoMode
+                ? (lockedLanguage.map { "已锁定\($0.displayName)" }
+                   ?? "自动探测中（暂定\(language.displayName)）")
+                : "手动\(language.displayName)"
+            lastTranslationError =
+                "\(reason)（\(lockDesc)，连续失败 \(consecutiveTranslationFailures) 次）"
+            translationDiagnosticText = lastTranslationError
             languagePackText = reason
-            lastFailedSource = text
-            lastFailedAt = Date()
-            // 失败句不算已送翻，看门狗冷却后/新半句还能再试。
+            // 中文还空着且连败：小字提示原因，不无限空白无声。
+            if translatedText.isEmpty, consecutiveTranslationFailures >= 2 {
+                translationHintText = "翻译重试中：\(reason.replacingOccurrences(of: "翻译失败：", with: ""))"
+            }
+            // 连败 3 次：锁定语言/语言包大概率错了，解锁重探自愈，
+            // 不要死锁在错语言上。20 秒冷却防连环重启识别。
+            if consecutiveTranslationFailures >= 3, isAutoMode,
+               Date().timeIntervalSince(lastLanguageResetAt) > 20 {
+                lastLanguageResetAt = Date()
+                consecutiveTranslationFailures = 0
+                lockedLanguage = nil
+                probeTier = 0
+                lowConfidenceFinals = 0
+                detectedLanguageText = "自动识别中…"
+                recognitionStateText = "翻译连败，重新自动识别语言"
+                if isRunning { restartRecognition() }
+            }
+            // 失败句不算已送翻、无冷却：新半句立刻送，
+            // 同一句看门狗约半秒内自动重试。
             if lastTranslatedSource == text { lastTranslatedSource = "" }
         }
         // 接着翻排队句（只翻最新一句）；排队句已被更新的原文

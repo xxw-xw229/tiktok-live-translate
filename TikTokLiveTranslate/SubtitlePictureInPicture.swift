@@ -301,6 +301,15 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
     private var heartbeatTimer: Timer?
     private var currentOriginal = ""
     private var currentTranslated = ""
+    /// 翻译连败小字提示：中文还空着时在中文区小字显示原因，
+    /// 不无限空白；译文一到自动不显示。
+    private var translationHint = ""
+
+    func setTranslationHint(_ hint: String) {
+        guard hint != translationHint else { return }
+        translationHint = hint
+        enqueueFrame()
+    }
     /// 屏幕评论翻译，最新在前最多 2 条，只显示在下区「屏幕评论」小字区。
     private var currentScreenLines: [String] = []
     private var startRetryCount = 0
@@ -747,6 +756,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         let signature = [
             bilingual ? currentOriginal : "",
             currentTranslated,
+            translationHint,
             currentScreenLines.joined(separator: "\u{1}"),
             languageLabel,
             speechTranslationEnabled ? "speech-on" : "speech-off",
@@ -794,6 +804,7 @@ final class SubtitlePictureInPicture: NSObject, ObservableObject {
         guard let pixelBuffer = SubtitleRenderer.render(
             original: bilingual ? currentOriginal : "",
             translated: currentTranslated,
+            translationHint: translationHint,
             screenLines: currentScreenLines,
             speechTranslationEnabled: speechTranslationEnabled,
             screenTranslationEnabled: screenTranslationEnabled,
@@ -1003,6 +1014,7 @@ enum SubtitleRenderer {
     static func render(
         original: String,
         translated: String,
+        translationHint: String = "",
         screenLines: [String],
         speechTranslationEnabled: Bool,
         screenTranslationEnabled: Bool,
@@ -1192,6 +1204,25 @@ enum SubtitleRenderer {
             attributes: translatedAttrs,
             context: nil
         )
+
+        // 中文还空着但翻译连败：小字提示原因，不无限空白无声。
+        if translated.isEmpty, !translationHint.isEmpty {
+            let hintStyle = NSMutableParagraphStyle()
+            hintStyle.alignment = .center
+            hintStyle.lineBreakMode = .byWordWrapping
+            let hintAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 20 * fontScale),
+                .foregroundColor: UIColor(white: 0.55, alpha: 1),
+                .paragraphStyle: hintStyle,
+            ]
+            (translationHint as NSString).draw(
+                with: CGRect(x: padding, y: translatedY,
+                             width: textWidth, height: translatedHeight),
+                options: [.usesLineFragmentOrigin],
+                attributes: hintAttrs,
+                context: nil
+            )
+        }
 
         // 下区「屏幕评论」：细线分隔 + 标签一行 + 评论小字淡字最多 2 条，
         // 每条单独排版、最多 2 行换行完整显示（长了缩字号/显示尾部），

@@ -216,6 +216,9 @@ struct ContentView: View {
             pip.update(original: engine.originalText, translated: engine.translatedText)
             syncSpeechEcho()
         }
+        .onChange(of: engine.translationHintText) { _, hint in
+            pip.setTranslationHint(hint)
+        }
         .onChange(of: engine.originalText) { _, _ in
             pip.update(original: engine.originalText, translated: engine.translatedText)
             syncSpeechEcho()
@@ -616,6 +619,14 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 72,
                        alignment: .topLeading)
                 .padding(.top, 6)
+            // 翻译连败且中文还空着：小字提示原因，不无限空白。
+            if engine.translatedText.isEmpty,
+               !engine.translationHintText.isEmpty {
+                Text(engine.translationHintText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.warning)
+                    .padding(.top, 2)
+            }
 
             // 评论翻译关掉时整区隐藏；说话区在上面不跳。
             if screenTextEnabled {
@@ -850,7 +861,7 @@ struct ContentView: View {
                 HStack(alignment: .top) {
                     settingLabel(
                         "翻译速度",
-                        "同时管主播说的话和屏幕评论：往左慢一点、稳一点，往右快一点、跟得紧。中间是推荐位置，拖动立刻生效。"
+                        "翻译本身永远立刻翻，这个滑杆只管显示节奏：往左字幕停顿后保留久一点、评论换得慢一点；往右保留短一点、评论跟得紧。中间是推荐位置，拖动立刻生效。"
                     )
                     Spacer()
                     Text(engine.translationSpeedLabel)
@@ -937,7 +948,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     settingLabel(
                         "朗读语速",
-                        "往左读慢一点，往右读快一点；还会随上面的翻译速度小幅联动。拖动立刻生效。"
+                        "往左读慢一点，往右读快一点。拖动立刻生效。"
                     )
                     HStack(spacing: 10) {
                         Text("慢")
@@ -1103,6 +1114,11 @@ struct ContentView: View {
                 title: "翻译语言包",
                 ok: engine.languagePackText.contains("已就绪"),
                 hint: engine.languagePackText
+            ),
+            CheckItem(
+                title: "主播翻译",
+                ok: engine.lastTranslationError.isEmpty,
+                hint: engine.translationDiagnosticText
             ),
             CheckItem(
                 title: "共享连接（扩展心跳）",
