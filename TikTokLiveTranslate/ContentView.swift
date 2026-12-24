@@ -25,6 +25,9 @@ struct ContentView: View {
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var preparedSourceCode = ""
     @State private var preparePackTask: Task<Void, Never>?
+    /// 冷启动只强制触发一次语言包下载检查，之后靠按钮/智能体，
+    /// 不许每次回前台都弹下载确认烦用户。
+    @State private var didForcePackOnLaunch = false
     @State private var broadcastWasRunning = false
     @State private var autoOpenedThisBroadcast = false
     /// 冷启动只认第一次 onAppear：共享+翻译都在跑就自动飘窗，
@@ -119,7 +122,21 @@ struct ContentView: View {
             engine.sourceLanguage = SourceLanguage.by(id: selectedLanguageID)
             engine.setAutoMode(autoLanguage)
             updateLanguageLabel()
+            // 智能体自动修的两个出口：触发语言包下载、飘出字幕窗。
+            engine.onRequestLanguagePackDownload = {
+                scheduleForcePackDownload(delayNanoseconds: 700_000_000)
+            }
+            engine.onRequestPipStart = {
+                if !pip.userClosedWindow { pip.start() }
+            }
+            syncAgentExternalState()
             prepareLanguagePack()
+            if !didForcePackOnLaunch {
+                didForcePackOnLaunch = true
+                // 等根视图真上屏再触发，下载确认弹窗才弹得出来；
+                // 挂在常驻根视图上，不挂设置 sheet。
+                scheduleForcePackDownload(delayNanoseconds: 900_000_000)
+            }
             engine.start()
             engine.setMusicShieldEnabled(blockMusicEnabled)
             screenEngine.setEnabled(screenTextEnabled)
@@ -194,6 +211,15 @@ struct ContentView: View {
             // 防系统会话还停在暂定语言（如马来文）上。
             if locked { prepareLanguagePack() }
         }
+        .onChange(of: screenEngine.statusText) { _, _ in
+            syncAgentExternalState()
+        }
+        .onChange(of: pip.isActive) { _, _ in
+            syncAgentExternalState()
+        }
+        .onChange(of: pip.userClosedWindow) { _, _ in
+            syncAgentExternalState()
+        }
         .onChange(of: screenEngine.lines) { _, lines in
             pip.updateScreen(lines: screenTextEnabled ? lines : [])
             // 评论朗读默认关；开着且评论翻译没关才读最新一条。
@@ -205,23 +231,61 @@ struct ContentView: View {
             // 调大条数时把引擎保留的第三条立刻送进小窗。
             pip.updateScreen(lines: screenTextEnabled ? screenEngine.lines : [])
         }
-        // 首次使用时触发系统下载语言包，并把状态显示出来，不吞错误。
+        // 语言包下载/准备：挂在常驻根视图上，configuration 失效
+        // 就重跑，prepareTranslation 真弹系统下载确认弹窗。
+        // 状态按 LanguageAvailability 如实回填：已下载/下载中/没下好。
         .translationTask(translationConfig) { session in
             let sourceCode = preparedSourceCode
+            let displayName = SourceLanguage.all
+                .first { $0.translationCode == sourceCode }?.displayName
+                ?? sourceCode
+            let target = Locale.Language(identifier: "zh-Hans")
+            let source = Locale.Language(identifier: sourceCode)
             await MainActor.run {
-                engine.languagePackText = "语言包检查/下载中…（第一次要联网等一会儿）"
+                engine.languagePackDownloading = true
+                engine.languagePackReady = false
+                engine.languagePackText =
+                    "语言包检查中…（\(displayName)→中文）"
             }
-            do {
-                try await session.prepareTranslation()
-                await MainActor.run { engine.languagePackText = "翻译语言包已就绪" }
-            } catch {
+            let availability = LanguageAvailability()
+            let status = await availability.status(from: source, to: target)
+            if status == .unsupported {
                 await MainActor.run {
-                    engine.languagePackText = "翻译语言包没就绪：联网后再选一次语言"
+                    engine.languagePackDownloading = false
+                    engine.languagePackReady = false
+                    engine.languagePackText =
+                        "苹果本机不支持\(displayName)→中文，走在线翻译"
+                }
+            } else {
+                if status == .supported {
+                    await MainActor.run {
+                        engine.languagePackText =
+                            "语言包下载中…（\(displayName)→中文，弹窗出现时点下载）"
+                    }
+                }
+                do {
+                    try await session.prepareTranslation()
+                    let after = await availability.status(
+                        from: source, to: target)
+                    await MainActor.run {
+                        engine.languagePackDownloading = false
+                        engine.languagePackReady = after == .installed
+                        engine.languagePackText = after == .installed
+                            ? "翻译语言包已就绪（\(displayName)→中文，已下载）"
+                            : "语言包还没下载好（\(displayName)→中文），点检查里的「下载语言包」；现在先走在线翻译"
+                    }
+                } catch {
+                    await MainActor.run {
+                        engine.languagePackDownloading = false
+                        engine.languagePackReady = false
+                        engine.languagePackText =
+                            "语言包还没下载好（\(displayName)→中文），点检查里的「下载语言包」，弹窗出现时点下载；现在先走在线翻译"
+                    }
                 }
             }
             // 把系统会话交给引擎主播翻译直接用，并保持任务存活：
             // 任务一结束会话就失效。配置变化时旧任务被取消，
-            // 凭代次清掉旧会话，新任务交新会话。
+            // 凭代次清掉旧会话，新任务交新会话。全软件只留这一条。
             let generation = await MainActor.run {
                 engine.setTaskTranslationSession(session,
                                                  sourceCode: sourceCode)
@@ -364,16 +428,29 @@ struct ContentView: View {
     }
 
     private var statusCard: some View {
-        // 状态只占一行：小圆点 + 一句话，不再堆第二行说明。
-        HStack(spacing: 9) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 8, height: 8)
-            Text(statusTitle)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-            Spacer()
+        // 状态一行 + 智能体小状态一行：绿点正常，黄点正在修/等用户。
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                Text(statusTitle)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer()
+            }
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(engine.agentHealthy
+                          ? Theme.success : Theme.warning)
+                    .frame(width: 6, height: 6)
+                Text("智能体：\(engine.agentStatusText)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(2)
+                Spacer()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -824,6 +901,7 @@ struct ContentView: View {
                             sectionHeading("字幕与屏幕")
                             settingsRow
                         }
+                        agentCard
                         selfCheckCard
                         if !engine.history.isEmpty {
                             historyCard
@@ -922,6 +1000,11 @@ struct ContentView: View {
                     "自动读评论、标题翻成中文，显示在「屏幕评论」区。关掉后整区隐藏并停止读屏省电；主播说话不受影响。"
                 )
             }
+            rowDivider
+            settingLabel(
+                "在线翻译兜底",
+                "苹果本机翻译没回时自动在线翻译，只发送要翻译的文字，不发送画面和声音；语言包下好后优先本机翻译。"
+            )
             rowDivider
             Toggle(isOn: Binding(
                 get: { engine.speechNarrationEnabled },
@@ -1134,12 +1217,17 @@ struct ContentView: View {
             ),
             CheckItem(
                 title: "翻译语言包",
-                ok: engine.languagePackText.contains("已就绪"),
-                hint: engine.languagePackText
+                // 语言包没下好但在线通：字幕不受影响，不打红叉，
+                // 但文案如实写明没下好和怎么下。
+                ok: engine.languagePackReady || engine.onlineTranslationOK,
+                hint: engine.languagePackReady || !engine.onlineTranslationOK
+                    ? engine.languagePackText
+                    : "\(engine.languagePackText)；在线翻译通，字幕不受影响"
             ),
             CheckItem(
                 title: "翻译自检",
-                ok: engine.translationSelfTestText.contains("成功"),
+                ok: engine.translationSelfTestText.contains("成功")
+                    || engine.translationSelfTestText.contains("翻译通"),
                 hint: engine.translationSelfTestText
             ),
             CheckItem(
@@ -1188,12 +1276,52 @@ struct ContentView: View {
                 ok: screenTextEnabled
                     && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty)
                     && !screenEngine.statusText.contains("没就绪")
+                    && !screenEngine.statusText.contains("没通")
                     && !screenEngine.statusText.contains("超时"),
                 hint: screenTextEnabled
                     ? screenEngine.statusText
                     : "已关闭，在上面开关里打开（默认开）"
             ),
         ]
+    }
+
+    /// 软件内智能体：持续巡查、发现问题自动修、修不好如实说。
+    private var agentCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(engine.agentHealthy
+                          ? Theme.success : Theme.warning)
+                    .frame(width: 8, height: 8)
+                Text("智能体")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(engine.agentHealthy ? "正常" : "处理中")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(engine.agentHealthy
+                                     ? Theme.success : Theme.warning)
+            }
+            Text(engine.agentStatusText)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textSecondary)
+                .lineSpacing(3)
+            if !engine.agentLog.isEmpty {
+                rowDivider
+                Text("最近记录")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+                ForEach(engine.agentLog, id: \.self) { line in
+                    Text(line)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineSpacing(3)
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle()
     }
 
     private var selfCheckCard: some View {
@@ -1218,6 +1346,27 @@ struct ContentView: View {
                     Spacer()
                 }
             }
+            rowDivider
+            Button {
+                downloadLanguagePack()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle")
+                    Text(engine.languagePackDownloading
+                         ? "语言包下载中…"
+                         : "下载语言包（\(engine.effectiveTranslationLanguage.displayName)→中文）")
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                }
+                .foregroundStyle(Theme.accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(engine.languagePackDownloading)
+            Text("苹果本机翻译要先下载语言包，点了会弹系统下载确认；没下好时智能体自动切在线翻译，只发送要翻译的文字，不发送画面和声音。")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textTertiary)
+                .lineSpacing(3)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1321,7 +1470,7 @@ struct ContentView: View {
             diagnosticLine(pip.frameDiagnosticText)
             diagnosticLine("\(engine.languagePackText)\(engine.lastTranslationError.isEmpty ? "" : " · \(engine.lastTranslationError)") · \(SharedConfig.diagnosticText)")
             diagnosticLine("\(engine.detectedLanguageText) · \(screenEngine.statusText)（最近识别 \(screenEngine.lastLineCount) 行）")
-            Text("戴耳机也能用，不用开外放。只听直播/视频声音，不录你说话；屏幕画面只在本机识别，不存不上传。字幕目标说完约1~2秒出中文，要先听到词才能识别，不是零延迟。")
+            Text("戴耳机也能用，不用开外放。只听直播/视频声音，不录你说话；屏幕画面只在本机识别，不存不上传。在线翻译兜底只发送要翻译的文字，不发送画面和声音。字幕目标说完约1~2秒出中文，要先听到词才能识别，不是零延迟。")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.textTertiary)
                 .lineSpacing(4)
@@ -1347,14 +1496,15 @@ struct ContentView: View {
         // （自动=锁定优先、手动=手动语言），不另算一份。
         let language = engine.effectiveTranslationLanguage
         let code = language.translationCode
-        guard code != preparedSourceCode else { return }
+        guard code != preparedSourceCode || translationConfig == nil else { return }
         preparePackTask?.cancel()
         // 已锁定/手动：立刻准备，不防抖；探测暂定才防抖防跳。
         let delay: UInt64 = (engine.isLanguageLocked || !autoLanguage)
             ? 0 : 1_500_000_000
         preparePackTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled, code != preparedSourceCode else { return }
+            guard !Task.isCancelled, code != preparedSourceCode
+                    || translationConfig == nil else { return }
             preparedSourceCode = code
             translationConfig = TranslationSession.Configuration(
                 source: Locale.Language(identifier: code),
@@ -1362,6 +1512,52 @@ struct ContentView: View {
             )
         }
     }
+
+    /// 强制触发语言包下载：同语言对就 invalidate 配置重跑
+    /// translationTask（旧版同码直接 return，下载弹窗永远不弹），
+    /// 不同语言对就换新配置。prepareTranslation 负责真弹确认弹窗。
+    private func forcePrepareLanguagePack() {
+        preparePackTask?.cancel()
+        let code = engine.effectiveTranslationLanguage.translationCode
+        let sameCode = preparedSourceCode == code
+            && translationConfig != nil
+        preparedSourceCode = code
+        engine.languagePackDownloading = true
+        engine.languagePackText =
+            "语言包下载中…（\(engine.effectiveTranslationLanguage.displayName)→中文，弹窗出现时点下载）"
+        if sameCode {
+            translationConfig?.invalidate()
+        } else {
+            translationConfig = TranslationSession.Configuration(
+                source: Locale.Language(identifier: code),
+                target: Locale.Language(identifier: "zh-Hans")
+            )
+        }
+    }
+
+    /// 延迟强制触发：等根视图上屏/设置 sheet 关掉再触发，
+    /// 下载确认弹窗才弹得出来（挂在 sheet 上会被挡）。
+    private func scheduleForcePackDownload(delayNanoseconds: UInt64) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard scenePhase == .active else { return }
+            forcePrepareLanguagePack()
+        }
+    }
+
+    /// 检查页「下载语言包」按钮：先关设置，再触发系统下载当前语言对。
+    private func downloadLanguagePack() {
+        showSettings = false
+        scheduleForcePackDownload(delayNanoseconds: 700_000_000)
+    }
+
+    /// 把评论/字幕窗状态同步给智能体巡查。
+    private func syncAgentExternalState() {
+        engine.agentScreenStatusText = screenEngine.statusText
+        engine.agentPipActive = pip.isActive
+        engine.agentPipUserClosed = pip.userClosedWindow
+    }
+
 }
 
 // MARK: - 高级版视觉主题（只管样式，不碰逻辑）

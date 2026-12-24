@@ -1,13 +1,13 @@
 import Foundation
 import ImageIO
 import NaturalLanguage
-import Translation
 import Vision
 
 /// 屏幕文字翻译：读扩展抽的屏幕帧（评论、标题、画面上的字），
 /// 本机 OCR 识别、去重、翻成中文，显示在字幕窗下区。
 ///
-/// 隐私：画面只在这台手机里识别，识别完即弃，不存档、不上传。
+/// 隐私：画面只在这台手机里识别，识别完即弃，不存档、不上传；
+/// 评论翻译走在线兜底时只发送评论文字，不发送画面和声音。
 /// 优先级：声音字幕是主线，屏幕文字是副线——忙时丢帧，
 /// 发热时降帧并明示，绝不拖慢声音字幕。
 /// 受保护视频（Netflix 等 DRM）共享画面是黑屏，读不到字会明示，
@@ -467,73 +467,24 @@ final class ScreenTextEngine: ObservableObject {
             }
         }
         if !codes.contains("en") { codes.append("en") }
-        var lastError: Error?
+        // 评论翻译走在线兜底（MyMemory 为主、Google 备用）：
+        // 不再每条评论新建苹果翻译会话堵系统翻译服务
+        // （主播中文被拖超时空白的帮凶）。判定语言不支持
+        // 才换语言码重试，网络/额度失败立刻回退原文等重试。
         for attempt in codes {
             do {
-                let translated = try await Self.translateOnce(
-                    line, sourceCode: attempt, timeout: 4)
+                let translated = try await OnlineTranslator.translate(
+                    line, sourceCode: attempt)
                 return (translated, true)
+            } catch let error as OnlineTranslationError
+                where error.isUnsupportedLanguage {
+                continue
             } catch {
-                lastError = error
+                break
             }
         }
-        // 状态如实写：超时就写超时，只有语言包真没下载/
-        // 不支持才写没就绪，不许一律甩锅语言包（真机截图
-        // 语言包已就绪、评论却写没就绪，自相矛盾）。
-        if let lastError,
-           TranslationError.notInstalled ~= lastError
-            || TranslationError.unsupportedLanguagePairing ~= lastError
-            || TranslationError.unsupportedSourceLanguage ~= lastError {
-            setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
-        } else {
-            setStatus("屏幕文字：评论翻译超时，先显示原文（会自动重试）")
-        }
+        setStatus("屏幕文字：评论翻译没通（在线也没通），先显示原文（会自动重试）")
         return (line, false)
-    }
-
-    /// 一次评论翻译：全新 session + 4 秒超时竞速（不取消 session），
-    /// 防评论翻译卡死占着通道拖主播翻译。
-    private nonisolated static func translateOnce(
-        _ text: String, sourceCode: String, timeout: TimeInterval
-    ) async throws -> String {
-        let session = TranslationSession(
-            installedSource: Locale.Language(identifier: sourceCode),
-            target: Locale.Language(identifier: "zh-Hans")
-        )
-        return try await withCheckedThrowingContinuation { continuation in
-            let box = CommentResumeOnce(continuation)
-            Task {
-                do {
-                    let response = try await session.translate(text)
-                    box.resume(returning: response.targetText)
-                } catch {
-                    box.resume(throwing: error)
-                }
-            }
-            Task {
-                try? await Task.sleep(
-                    nanoseconds: UInt64(timeout * 1_000_000_000))
-                box.resume(throwing: CommentTimeoutError())
-            }
-        }
-    }
-
-    private struct CommentTimeoutError: Error {}
-
-    private final class CommentResumeOnce: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<String, Error>?
-        init(_ continuation: CheckedContinuation<String, Error>) {
-            self.continuation = continuation
-        }
-        func resume(returning value: String) {
-            lock.lock(); let cont = continuation; continuation = nil; lock.unlock()
-            cont?.resume(returning: value)
-        }
-        func resume(throwing error: Error) {
-            lock.lock(); let cont = continuation; continuation = nil; lock.unlock()
-            cont?.resume(throwing: error)
-        }
     }
 
     /// 判语种：先看文字系统（假名=日文、谚文=韩文、泰文=泰文），
