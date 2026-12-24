@@ -354,36 +354,27 @@ final class ScreenTextEngine: ObservableObject {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // 一批最多 4 条并行翻（旧版串行逐条等），顺序保持不变；
-            // 缓存命中的直接用，不进翻译通道。
+            // 评论批量合并：同语言评论拼成一次在线请求，
+            // 不再一条评论一个请求刷接口；缓存命中不发请求。
+            // 评论走低优先级闸门，主播翻译在途时评论让路。
             var slots: [String?] = fresh.map {
                 self.translationCache[Self.fingerprint(of: $0)]
             }
-            // 最多 2 条并行：评论是副线，4 路齐发会和主播翻译
-            // 抢系统翻译服务，主播中文被拖超时空白（真机）。
             let pending = fresh.enumerated().filter { slots[$0.offset] == nil }
-            var cursor = 0
-            while cursor < pending.count {
-                let batch = Array(pending[cursor..<min(cursor + 2, pending.count)])
-                cursor += batch.count
-                await withTaskGroup(of: (Int, String).self) { group in
-                    for (index, line) in batch {
-                        group.addTask { @MainActor [weak self] in
-                            guard let self else { return (index, line) }
-                            return (index, await self.translateLine(line).text)
-                        }
-                    }
-                    for await (index, translated) in group {
-                        slots[index] = translated
-                        // 翻失败回退原文的不许进缓存、不许占去重名额：
-                        // 旧版把原文当译文缓存+指纹已见，这条评论
-                        // 永远不再重试，评论区长期不译（真机）。
-                        if translated != fresh[index] {
-                            self.translationCache[Self.fingerprint(of: fresh[index])] = translated
-                        } else {
-                            self.seenFingerprints.removeValue(
-                                forKey: Self.fingerprint(of: fresh[index]))
-                        }
+            if !pending.isEmpty {
+                let results = await self.translateBatch(
+                    pending.map { $0.element })
+                for (position, item) in pending.enumerated() {
+                    let translated = results[position]
+                    slots[item.offset] = translated
+                    // 翻失败回退原文的不许进缓存、不许占去重名额：
+                    // 旧版把原文当译文缓存+指纹已见，这条评论
+                    // 永远不再重试，评论区长期不译（真机）。
+                    if translated != fresh[item.offset] {
+                        self.translationCache[Self.fingerprint(of: fresh[item.offset])] = translated
+                    } else {
+                        self.seenFingerprints.removeValue(
+                            forKey: Self.fingerprint(of: fresh[item.offset]))
                     }
                 }
             }
@@ -449,6 +440,60 @@ final class ScreenTextEngine: ObservableObject {
         }
     }
 
+    /// 评论批量翻译：按判定语言分组，同组用换行拼成一次请求，
+    /// 译文按行拆回；行数对不上就逐条翻保正确。失败回退原文。
+    private func translateBatch(_ lines: [String]) async -> [String] {
+        var results = lines
+        var groups: [String: [Int]] = [:]
+        for (index, line) in lines.enumerated() {
+            let code = Self.detectLanguageCode(of: line)
+            if code == "zh" { continue }
+            groups[code, default: []].append(index)
+        }
+        for (code, indices) in groups {
+            if indices.count == 1 {
+                results[indices[0]] =
+                    await translateLine(lines[indices[0]]).text
+                continue
+            }
+            let joined = indices.map { lines[$0] }
+                .joined(separator: "\n")
+            var codes = [code]
+            if code != "en" { codes.append("en") }
+            var done = false
+            for attempt in codes {
+                do {
+                    let translated = try await OnlineTranslator.translate(
+                        joined, sourceCode: attempt, priority: .comment)
+                    let parts = translated
+                        .components(separatedBy: "\n")
+                        .map { $0.trimmingCharacters(
+                            in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    if parts.count == indices.count {
+                        for (position, index) in indices.enumerated() {
+                            results[index] = parts[position]
+                        }
+                        done = true
+                    }
+                    break
+                } catch let error as OnlineTranslationError
+                    where error.isUnsupportedLanguage {
+                    continue
+                } catch {
+                    break
+                }
+            }
+            if !done {
+                for index in indices {
+                    results[index] =
+                        await translateLine(lines[index]).text
+                }
+            }
+        }
+        return results
+    }
+
     private func translateLine(_ line: String) async -> (text: String, ok: Bool) {
         let code = Self.detectLanguageCode(of: line)
         guard code != "zh" else { return (line, true) }
@@ -467,14 +512,14 @@ final class ScreenTextEngine: ObservableObject {
             }
         }
         if !codes.contains("en") { codes.append("en") }
-        // 评论翻译走在线兜底（MyMemory 为主、Google 备用）：
+        // 评论翻译走在线兜底（Google 为主、MyMemory 最后备用）：
         // 不再每条评论新建苹果翻译会话堵系统翻译服务
         // （主播中文被拖超时空白的帮凶）。判定语言不支持
         // 才换语言码重试，网络/额度失败立刻回退原文等重试。
         for attempt in codes {
             do {
                 let translated = try await OnlineTranslator.translate(
-                    line, sourceCode: attempt)
+                    line, sourceCode: attempt, priority: .comment)
                 return (translated, true)
             } catch let error as OnlineTranslationError
                 where error.isUnsupportedLanguage {

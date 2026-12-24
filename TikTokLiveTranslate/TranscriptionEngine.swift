@@ -9,14 +9,15 @@ import Translation
 
 /// 在线翻译兜底（免费无密钥）：苹果本机翻译会话真机挂住不返回时，
 /// 主播/评论立刻走在线接口上屏，不再无限空白。
-/// 主接口 MyMemory，失败再试 Google translate_a 非官方端点，双备。
+/// 3.2 起 Google 为在线主接口，MyMemory 只作最后备用
+/// （真机 MyMemory 免费额度已用完，先撞它只会白等）。
 /// 隐私：只发送要翻译的文字，不发送画面和声音。
 enum OnlineTranslationError: Error {
     case http(Int, String)
     case badResponse(String)
     case quota(String)
     case unsupportedLanguage(String)
-    case network(String)
+    case network(String, String)
 
     var isUnsupportedLanguage: Bool {
         if case .unsupportedLanguage = self { return true }
@@ -26,15 +27,21 @@ enum OnlineTranslationError: Error {
     var shortText: String {
         switch self {
         case .http(let code, let provider):
-            return "\(provider)返回\(code)"
+            // 状态码如实报；只有 MyMemory 的额度警告才叫额度用完，
+            // Google 的 403/429 是被限流/拒绝，不能误报成额度。
+            return code == 403 || code == 429
+                ? "\(provider)返回\(code)（被限流或拒绝）"
+                : "\(provider)返回\(code)"
         case .badResponse(let provider):
             return "\(provider)返回看不懂"
         case .quota(let provider):
             return "\(provider)免费额度用完"
         case .unsupportedLanguage(let provider):
             return "\(provider)不支持这个语言"
-        case .network(let provider):
-            return "\(provider)连不上（检查网络）"
+        case .network(let provider, let detail):
+            return detail.isEmpty
+                ? "\(provider)连不上（检查网络）"
+                : "\(provider)连不上（\(detail)，检查网络）"
         }
     }
 }
@@ -44,11 +51,50 @@ struct OnlineTranslationResult {
     let provider: String
 }
 
+/// 在线请求优先级：主播字幕永远排在评论前面。
+enum OnlineTranslationPriority {
+    case host
+    case selfTest
+    case comment
+}
+
+/// 在线请求闸门：全局最小间隔防接口限流；评论请求在主播
+/// 请求在途时让路（最多等 2 秒防评论饿死）。
+private actor OnlineRequestGate {
+    private var lastStartAt = Date.distantPast
+    private var hostActive = 0
+    private let minInterval: TimeInterval = 0.35
+
+    func acquire(_ priority: OnlineTranslationPriority) async {
+        let waitStarted = Date()
+        while true {
+            let now = Date()
+            let intervalOK =
+                now.timeIntervalSince(lastStartAt) >= minInterval
+            let hostClear = priority != .comment || hostActive == 0
+                || now.timeIntervalSince(waitStarted) >= 2
+            if intervalOK && hostClear {
+                lastStartAt = now
+                if priority == .host { hostActive += 1 }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    func release(_ priority: OnlineTranslationPriority) {
+        if priority == .host { hostActive = max(0, hostActive - 1) }
+    }
+}
+
 enum OnlineTranslator {
-    static let providerPrimary = "在线主接口"
-    static let providerBackup = "在线备用接口"
-    /// 智能体记住的上次有效接口：主播和评论共用同一顺序，
-    /// 主接口变慢/额度出问题时先走备用，不每句都撞主接口。
+    static let providerGoogle = "Google在线"
+    static let providerMyMemory = "MyMemory在线"
+    /// 兼容旧调用名：主接口=Google，备用=MyMemory。
+    static let providerPrimary = providerGoogle
+    static let providerBackup = providerMyMemory
+    private static let gate = OnlineRequestGate()
+    /// 智能体记住的上次有效接口：Google 通就一直先走 Google。
     private static let preferredLock = NSLock()
     private static var preferredProviderStorage: String?
     static var preferredProvider: String? {
@@ -57,9 +103,32 @@ enum OnlineTranslator {
             return preferredProviderStorage
         }
         set {
-            preferredLock.lock(); preferredProviderStorage = newValue
+            preferredLock.lock()
+            preferredProviderStorage = normalizeProvider(newValue)
             preferredLock.unlock()
         }
+    }
+    /// 旧版存的是「在线主接口」(MyMemory)/「在线备用接口」(Google)，
+    /// 读回来要映射到真实接口，不能把旧主接口误当 Google。
+    static func normalizeProvider(_ value: String?) -> String? {
+        switch value {
+        case providerGoogle, "在线备用接口": return providerGoogle
+        case providerMyMemory, "在线主接口": return providerMyMemory
+        default: return nil
+        }
+    }
+    /// 译文缓存（主播/评论共用）：命中不发请求，省额度省时间。
+    private static let cacheLock = NSLock()
+    private static var cache: [String: String] = [:]
+    private static func cached(_ key: String) -> String? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return cache[key]
+    }
+    private static func storeCache(_ key: String, _ value: String) {
+        cacheLock.lock()
+        if cache.count > 400 { cache.removeAll() }
+        cache[key] = value
+        cacheLock.unlock()
     }
     /// 单个在线请求超时 3 秒。
     private static let requestTimeout: TimeInterval = 3
@@ -78,6 +147,8 @@ enum OnlineTranslator {
         }
     }
 
+    /// 严格百分号编码：只放行字母数字和 -._~，
+    /// 空格、标点、换行、| 等全部编码，长句不破 URL。
     private static func encoded(_ value: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
@@ -94,17 +165,25 @@ enum OnlineTranslator {
             cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: requestTimeout
         )
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        // 完整浏览器 UA：只写 Mozilla/5.0 在真机上可能被 Google 拒绝。
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                + "Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json, text/plain, */*",
+                         forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                         forHTTPHeaderField: "Accept-Language")
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw OnlineTranslationError.badResponse(provider)
             }
             guard http.statusCode == 200 else {
-                if http.statusCode == 400 {
-                    throw OnlineTranslationError.unsupportedLanguage(provider)
-                }
-                if http.statusCode == 403 || http.statusCode == 429 {
+                // 额度只认 MyMemory；Google 失败如实报状态码。
+                if provider == providerMyMemory,
+                   http.statusCode == 403 || http.statusCode == 429 {
                     throw OnlineTranslationError.quota(provider)
                 }
                 throw OnlineTranslationError.http(http.statusCode, provider)
@@ -112,8 +191,11 @@ enum OnlineTranslator {
             return data
         } catch let error as OnlineTranslationError {
             throw error
+        } catch let error as URLError {
+            throw OnlineTranslationError.network(
+                provider, "网络错误\(error.code.rawValue)")
         } catch {
-            throw OnlineTranslationError.network(provider)
+            throw OnlineTranslationError.network(provider, "")
         }
     }
 
@@ -127,11 +209,59 @@ enum OnlineTranslator {
         return trimmed
     }
 
-    /// MyMemory：api.mymemory.translated.net/get?q=...&langpair=en|zh-CN
+    /// 主接口 Google translate_a/single（client=gtx）。
+    /// 长句按约 1200 字切块逐块翻再拼接，防 URL 过长被拒；
+    /// 多段译文全部拼接，不丢后半句。
+    private static func translateViaGoogle(
+        _ text: String, source: String
+    ) async throws -> String {
+        let provider = providerGoogle
+        var chunks: [String] = []
+        var rest = text
+        while rest.count > 1200 {
+            let cut = rest.index(rest.startIndex, offsetBy: 1200)
+            let head = String(rest[..<cut])
+            // 尽量在空格/句号处切，不把词切成两半。
+            let breakAt = head.lastIndex(where: { " .!?。！？\n".contains($0) })
+            if let breakAt, head.distance(from: head.startIndex, to: breakAt) > 600 {
+                chunks.append(String(head[...breakAt]))
+                rest = String(rest[rest.index(after: breakAt)...])
+            } else {
+                chunks.append(head)
+                rest = String(rest[cut...])
+            }
+        }
+        if !rest.isEmpty { chunks.append(rest) }
+        var joinedAll = ""
+        for chunk in chunks {
+            let url = "https://translate.googleapis.com/translate_a/single"
+                + "?client=gtx&sl=\(encoded(source))&tl=zh-CN&dt=t"
+                + "&q=\(encoded(chunk))"
+            let data = try await fetch(url, provider: provider)
+            guard let root = try? JSONSerialization.jsonObject(with: data)
+                    as? [Any],
+                  let segments = root.first as? [Any]
+            else {
+                throw OnlineTranslationError.badResponse(provider)
+            }
+            var joined = ""
+            for segment in segments {
+                if let parts = segment as? [Any],
+                   let piece = parts.first as? String {
+                    joined += piece
+                }
+            }
+            joinedAll += try validated(joined, provider: provider)
+        }
+        return try validated(joinedAll, provider: provider)
+    }
+
+    /// 最后备用 MyMemory：api.mymemory.translated.net/get
+    /// 免费额度真机已用完，只在 Google 也失败时才试。
     private static func translateViaMyMemory(
         _ text: String, source: String
     ) async throws -> String {
-        let provider = providerPrimary
+        let provider = providerMyMemory
         // MyMemory 单次查询长度有限，字幕句本来就短，超长截断保命。
         let query = String(text.prefix(450))
         let url = "https://api.mymemory.translated.net/get?q=\(encoded(query))"
@@ -166,63 +296,83 @@ enum OnlineTranslator {
         return try validated(translated, provider: provider)
     }
 
-    /// 备用：Google translate_a/single 非官方端点（client=gtx）。
-    private static func translateViaGoogle(
-        _ text: String, source: String
-    ) async throws -> String {
-        let provider = providerBackup
-        let url = "https://translate.googleapis.com/translate_a/single"
-            + "?client=gtx&sl=\(encoded(source))&tl=zh-CN&dt=t"
-            + "&q=\(encoded(text))"
-        let data = try await fetch(url, provider: provider)
-        guard let root = try? JSONSerialization.jsonObject(with: data)
-                as? [Any],
-              let segments = root.first as? [Any]
-        else {
-            throw OnlineTranslationError.badResponse(provider)
-        }
-        var joined = ""
-        for segment in segments {
-            if let parts = segment as? [Any],
-               let piece = parts.first as? String {
-                joined += piece
-            }
-        }
-        return try validated(joined, provider: provider)
+    private static func operation(
+        for provider: String
+    ) -> (String, String) async throws -> String {
+        provider == providerMyMemory
+            ? translateViaMyMemory : translateViaGoogle
     }
 
     /// 在线翻译一句并报告实际成功的接口，智能体据此记住有效修法。
-    /// 默认 MyMemory 为主、Google 备用；智能体可把上次有效的
-    /// 备用接口提到第一位。任一接口失败（包括语言不支持）
-    /// 都换另一接口再试，两个都不行才抛最后一个错。
+    /// Google 为主、MyMemory 最后备用；智能体记住的接口排第一。
+    /// 缓存命中不发请求；请求过闸门（最小间隔+主播优先）。
     static func translateWithProvider(
         _ text: String, sourceCode: String,
-        preferredProvider: String? = nil
+        preferredProvider: String? = nil,
+        priority: OnlineTranslationPriority = .host
     ) async throws -> OnlineTranslationResult {
         let source = mappedSourceCode(sourceCode)
-        let preferred = preferredProvider ?? Self.preferredProvider
-        let providers: [(String, (String, String) async throws -> String)] =
-            preferred == providerBackup
-            ? [(providerBackup, translateViaGoogle),
-               (providerPrimary, translateViaMyMemory)]
-            : [(providerPrimary, translateViaMyMemory),
-               (providerBackup, translateViaGoogle)]
+        let cacheKey = "\(source)|\(text)"
+        if let hit = cached(cacheKey) {
+            return OnlineTranslationResult(
+                text: hit,
+                provider: normalizeProvider(preferredProvider)
+                    ?? Self.preferredProvider ?? providerGoogle)
+        }
+        let preferred = normalizeProvider(preferredProvider)
+            ?? Self.preferredProvider
+        var order = [providerGoogle, providerMyMemory]
+        if let preferred, preferred != providerGoogle {
+            order = [preferred, providerGoogle]
+        }
+        await gate.acquire(priority)
         var lastError: Error?
-        for (provider, operation) in providers {
+        for provider in order {
             do {
-                let translated = try await operation(text, source)
+                let translated = try await operation(for: provider)(text, source)
+                storeCache(cacheKey, translated)
+                await gate.release(priority)
                 return OnlineTranslationResult(text: translated,
                                                provider: provider)
             } catch {
                 lastError = error
             }
         }
+        await gate.release(priority)
         throw lastError ?? OnlineTranslationError.badResponse("在线")
     }
 
+    /// 只测某一个接口（自检分别报 Google/MyMemory 哪条通）。
+    /// 自检句走缓存：重复自检不重复烧额度。
+    static func translateWithSpecificProvider(
+        _ text: String, sourceCode: String, provider: String
+    ) async throws -> OnlineTranslationResult {
+        let source = mappedSourceCode(sourceCode)
+        let normalized = normalizeProvider(provider) ?? providerGoogle
+        let cacheKey = "\(normalized)|\(source)|\(text)"
+        if let hit = cached(cacheKey) {
+            return OnlineTranslationResult(text: hit, provider: normalized)
+        }
+        await gate.acquire(.selfTest)
+        do {
+            let translated = try await operation(for: normalized)(text, source)
+            storeCache(cacheKey, translated)
+            storeCache("\(source)|\(text)", translated)
+            await gate.release(.selfTest)
+            return OnlineTranslationResult(text: translated,
+                                           provider: normalized)
+        } catch {
+            await gate.release(.selfTest)
+            throw error
+        }
+    }
+
     static func translate(_ text: String,
-                          sourceCode: String) async throws -> String {
-        try await translateWithProvider(text, sourceCode: sourceCode).text
+                          sourceCode: String,
+                          priority: OnlineTranslationPriority = .comment
+    ) async throws -> String {
+        try await translateWithProvider(
+            text, sourceCode: sourceCode, priority: priority).text
     }
 }
 
@@ -978,7 +1128,8 @@ final class TranscriptionEngine: ObservableObject {
         // 冷启动立刻查一次：闪退/重启后扩展可能还在跑，
         // 第一眼就要显示对，不要等音频泵或下一轮轮询。
         OnlineTranslator.preferredProvider =
-            agentMemory.preferredOnlineProvider
+            OnlineTranslator.normalizeProvider(
+                agentMemory.preferredOnlineProvider)
         refreshBroadcastState()
         startBroadcastMonitor()
         startAgentPatrol()
@@ -1075,9 +1226,11 @@ final class TranscriptionEngine: ObservableObject {
 
     /// 记住实际翻通的在线接口，下次同类问题直接先走它。
     private func agentRememberOnlineProvider(_ provider: String) {
-        OnlineTranslator.preferredProvider = provider
-        guard agentMemory.preferredOnlineProvider != provider else { return }
-        agentMemory.preferredOnlineProvider = provider
+        let normalized = OnlineTranslator.normalizeProvider(provider)
+            ?? OnlineTranslator.providerGoogle
+        OnlineTranslator.preferredProvider = normalized
+        guard agentMemory.preferredOnlineProvider != normalized else { return }
+        agentMemory.preferredOnlineProvider = normalized
         persistAgentMemory()
     }
 
@@ -1153,8 +1306,8 @@ final class TranscriptionEngine: ObservableObject {
                 // 第一招先走备用接口（或上次有效的接口顺序），
                 // 还不行第二招换回主接口重测。
                 let target = step == 0
-                    ? OnlineTranslator.providerBackup
-                    : OnlineTranslator.providerPrimary
+                    ? OnlineTranslator.providerGoogle
+                    : OnlineTranslator.providerMyMemory
                 _ = remembered
                 method = "换\(target)重测翻译"
                 state = "正在修复"
@@ -1353,8 +1506,8 @@ final class TranscriptionEngine: ObservableObject {
             let key = "screen-fail"
             let step = attempts(key)
             let target = step % 2 == 0
-                ? OnlineTranslator.providerBackup
-                : OnlineTranslator.providerPrimary
+                ? OnlineTranslator.providerGoogle
+                : OnlineTranslator.providerMyMemory
             let method = step >= 2
                 ? "提示检查网络" : "换\(target)重试评论翻译"
             issues.append(AgentIssue(
@@ -1550,7 +1703,7 @@ final class TranscriptionEngine: ObservableObject {
     func runTranslationSelfTest() {
         guard !selfTestRunning else { return }
         selfTestRunning = true
-        translationSelfTestText = "翻译自检：正在分别测苹果本机和在线…"
+        translationSelfTestText = "翻译自检：正在分别测苹果本机、Google在线、MyMemory在线…"
         let testLanguage = effectiveTranslationLanguage
         let testCode = testLanguage.translationCode
         let testText = testCode == "en"
@@ -1580,21 +1733,29 @@ final class TranscriptionEngine: ObservableObject {
                     return .failure(error)
                 }
             }()
-            async let onlineOutcome: Result<(String, Double, String), Error> = {
+            // Google 与 MyMemory 分别测、分别报，不混成「在线」。
+            func onlineTest(_ provider: String) async
+                -> Result<(String, Double, String), Error> {
                 let started = Date()
                 do {
                     let result = try await OnlineTranslator
-                        .translateWithProvider(
-                            testText, sourceCode: testCode)
+                        .translateWithSpecificProvider(
+                            testText, sourceCode: testCode,
+                            provider: provider)
                     return .success((result.text,
                                      Date().timeIntervalSince(started),
                                      result.provider))
                 } catch {
                     return .failure(error)
                 }
-            }()
+            }
+            async let googleOutcome = onlineTest(
+                OnlineTranslator.providerGoogle)
+            async let myMemoryOutcome = onlineTest(
+                OnlineTranslator.providerMyMemory)
             let apple = await appleOutcome
-            let online = await onlineOutcome
+            let google = await googleOutcome
+            let myMemory = await myMemoryOutcome
             // 自检期间锁定语言变了：结果作废重跑，
             // 不拿旧语言的成功冒充当前语言正常。
             guard self.effectiveTranslationLanguage.id
@@ -1620,18 +1781,33 @@ final class TranscriptionEngine: ObservableObject {
                 parts.append(
                     "苹果本机没通（\(Self.shortTranslationError(error))）")
             }
-            switch online {
-            case .success(let (translated, elapsed, provider)):
-                anyOK = true
-                self.onlineTranslationOK = true
-                self.agentRememberOnlineProvider(provider)
-                parts.append(
-                    "\(provider)通（\(testLanguage.displayName)→中文，Hello → \(translated)，\(String(format: "%.1f", elapsed)) 秒）")
-            case .failure(let error):
-                self.onlineTranslationOK = false
-                parts.append(
-                    "在线没通（\(Self.shortTranslationError(error))）")
+            var onlineOK = false
+            for outcome in [google, myMemory] {
+                switch outcome {
+                case .success(let (translated, elapsed, provider)):
+                    anyOK = true
+                    onlineOK = true
+                    // Google 通就记住一直先走 Google；
+                    // 只有 Google 没通、MyMemory 通才记 MyMemory。
+                    if provider == OnlineTranslator.providerGoogle {
+                        self.agentRememberOnlineProvider(provider)
+                    }
+                    parts.append(
+                        "\(provider)通（\(testLanguage.displayName)→中文，Hello → \(translated)，\(String(format: "%.1f", elapsed)) 秒）")
+                case .failure(let error):
+                    parts.append(
+                        "\(Self.shortTranslationError(error))")
+                }
             }
+            // Google 通时确保记忆是 Google，不被后测的 MyMemory 覆盖。
+            if case .success = google {
+                self.agentRememberOnlineProvider(
+                    OnlineTranslator.providerGoogle)
+            } else if case .success = myMemory {
+                self.agentRememberOnlineProvider(
+                    OnlineTranslator.providerMyMemory)
+            }
+            self.onlineTranslationOK = onlineOK
             self.translationSelfTestText = anyOK
                 ? "翻译自检成功：" + parts.joined(separator: "；")
                 : "翻译自检失败（\(testLanguage.displayName)→中文）："
@@ -3100,7 +3276,15 @@ final class TranscriptionEngine: ObservableObject {
             }
             return
         }
-        // 2.9 退回 2.6：无失败冷却、无送翻节流。空闲立刻开翻；
+        // 省请求：半句只多了几个字且已有中文在屏，不重复送翻，
+        // 等增长够了/定稿再翻，防在线接口被半句刷爆限流。
+        if !isFinal, !translatedText.isEmpty,
+           !lastTranslatedSource.isEmpty,
+           text.hasPrefix(lastTranslatedSource),
+           text.count - lastTranslatedSource.count <= 3 {
+            return
+        }
+        // 2.9 退回 2.6：无失败冷却。空闲立刻开翻；
         // 在途时只留最新一句排队，在途一完成立刻翻它。
         guard translateInFlightSource == nil else {
             queuedTranslate = (text, language, isFinal, recordHistory)
@@ -3293,7 +3477,7 @@ final class TranscriptionEngine: ObservableObject {
                         agentTranslationLatencies.count - 12)
                 }
             }
-            if route.hasPrefix("在线") {
+            if route.contains("在线") {
                 onlineTranslationOK = true
                 agentRememberOnlineProvider(route)
             }
