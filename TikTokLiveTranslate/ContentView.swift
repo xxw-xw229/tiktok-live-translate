@@ -427,8 +427,17 @@ struct ContentView: View {
         return broadcastWasRunning ? Theme.danger : Color.white.opacity(0.35)
     }
 
+    /// 智能体状态颜色：正常绿、注意/正在修复黄、需要你操作红。
+    private var agentColor: Color {
+        switch engine.agentHealthStateText {
+        case "正常": return Theme.success
+        case "需要你操作": return Theme.danger
+        default: return Theme.warning
+        }
+    }
+
     private var statusCard: some View {
-        // 状态一行 + 智能体小状态一行：绿点正常，黄点正在修/等用户。
+        // 状态一行 + 智能体一行：健康分、状态和一句话同步显示。
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 9) {
                 Circle()
@@ -440,12 +449,12 @@ struct ContentView: View {
                     .lineLimit(1)
                 Spacer()
             }
-            HStack(spacing: 9) {
+            HStack(alignment: .top, spacing: 9) {
                 Circle()
-                    .fill(engine.agentHealthy
-                          ? Theme.success : Theme.warning)
+                    .fill(agentColor)
                     .frame(width: 6, height: 6)
-                Text("智能体：\(engine.agentStatusText)")
+                    .padding(.top, 5)
+                Text("智能体 \(engine.agentHealthScore) 分 · \(engine.agentHealthStateText)：\(engine.agentStatusText)")
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(2)
@@ -1285,33 +1294,61 @@ struct ContentView: View {
         ]
     }
 
-    /// 软件内智能体：持续巡查、发现问题自动修、修不好如实说。
+    /// 软件内智能体：健康评分、原因链、分级自修、长期记忆和预判。
     private var agentCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(engine.agentHealthy
-                          ? Theme.success : Theme.warning)
+                    .fill(agentColor)
                     .frame(width: 8, height: 8)
                 Text("智能体")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text(engine.agentHealthy ? "正常" : "处理中")
+                Text("\(engine.agentHealthScore) 分 · \(engine.agentHealthStateText)")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(engine.agentHealthy
-                                     ? Theme.success : Theme.warning)
+                    .foregroundStyle(agentColor)
             }
+            // 健康分进度条：一眼看清整体状态。
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.10))
+                    Capsule()
+                        .fill(agentColor)
+                        .frame(width: geometry.size.width
+                               * CGFloat(engine.agentHealthScore) / 100)
+                }
+            }
+            .frame(height: 6)
             Text(engine.agentStatusText)
                 .font(.system(size: 13))
-                .foregroundStyle(Theme.textSecondary)
+                .foregroundStyle(.white.opacity(0.88))
                 .lineSpacing(3)
-            if !engine.agentLog.isEmpty {
-                rowDivider
-                Text("最近记录")
+            VStack(alignment: .leading, spacing: 3) {
+                Text("原因链")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.textTertiary)
-                ForEach(engine.agentLog, id: \.self) { line in
+                Text(engine.agentReasonChainText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineSpacing(3)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("需要你做什么")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+                Text(engine.agentUserActionText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineSpacing(3)
+            }
+            if !engine.agentLog.isEmpty {
+                rowDivider
+                Text("最近记录（已记住有效的修法）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+                ForEach(Array(engine.agentLog.prefix(6)), id: \.self) { line in
                     Text(line)
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)

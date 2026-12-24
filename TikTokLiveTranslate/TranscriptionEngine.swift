@@ -39,7 +39,28 @@ enum OnlineTranslationError: Error {
     }
 }
 
+struct OnlineTranslationResult {
+    let text: String
+    let provider: String
+}
+
 enum OnlineTranslator {
+    static let providerPrimary = "在线主接口"
+    static let providerBackup = "在线备用接口"
+    /// 智能体记住的上次有效接口：主播和评论共用同一顺序，
+    /// 主接口变慢/额度出问题时先走备用，不每句都撞主接口。
+    private static let preferredLock = NSLock()
+    private static var preferredProviderStorage: String?
+    static var preferredProvider: String? {
+        get {
+            preferredLock.lock(); defer { preferredLock.unlock() }
+            return preferredProviderStorage
+        }
+        set {
+            preferredLock.lock(); preferredProviderStorage = newValue
+            preferredLock.unlock()
+        }
+    }
     /// 单个在线请求超时 3 秒。
     private static let requestTimeout: TimeInterval = 3
 
@@ -110,7 +131,7 @@ enum OnlineTranslator {
     private static func translateViaMyMemory(
         _ text: String, source: String
     ) async throws -> String {
-        let provider = "在线翻译"
+        let provider = providerPrimary
         // MyMemory 单次查询长度有限，字幕句本来就短，超长截断保命。
         let query = String(text.prefix(450))
         let url = "https://api.mymemory.translated.net/get?q=\(encoded(query))"
@@ -149,7 +170,7 @@ enum OnlineTranslator {
     private static func translateViaGoogle(
         _ text: String, source: String
     ) async throws -> String {
-        let provider = "在线备用翻译"
+        let provider = providerBackup
         let url = "https://translate.googleapis.com/translate_a/single"
             + "?client=gtx&sl=\(encoded(source))&tl=zh-CN&dt=t"
             + "&q=\(encoded(text))"
@@ -170,20 +191,38 @@ enum OnlineTranslator {
         return try validated(joined, provider: provider)
     }
 
-    /// 在线翻译一句：MyMemory 为主，失败再试 Google 备用。
-    /// 语言不支持时直接抛 unsupported，上层换语言码重试；
-    /// 网络/额度类失败也先试备用，两个都不行才抛最后一个错。
+    /// 在线翻译一句并报告实际成功的接口，智能体据此记住有效修法。
+    /// 默认 MyMemory 为主、Google 备用；智能体可把上次有效的
+    /// 备用接口提到第一位。任一接口失败（包括语言不支持）
+    /// 都换另一接口再试，两个都不行才抛最后一个错。
+    static func translateWithProvider(
+        _ text: String, sourceCode: String,
+        preferredProvider: String? = nil
+    ) async throws -> OnlineTranslationResult {
+        let source = mappedSourceCode(sourceCode)
+        let preferred = preferredProvider ?? Self.preferredProvider
+        let providers: [(String, (String, String) async throws -> String)] =
+            preferred == providerBackup
+            ? [(providerBackup, translateViaGoogle),
+               (providerPrimary, translateViaMyMemory)]
+            : [(providerPrimary, translateViaMyMemory),
+               (providerBackup, translateViaGoogle)]
+        var lastError: Error?
+        for (provider, operation) in providers {
+            do {
+                let translated = try await operation(text, source)
+                return OnlineTranslationResult(text: translated,
+                                               provider: provider)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? OnlineTranslationError.badResponse("在线")
+    }
+
     static func translate(_ text: String,
                           sourceCode: String) async throws -> String {
-        let source = mappedSourceCode(sourceCode)
-        do {
-            return try await translateViaMyMemory(text, source: source)
-        } catch let error as OnlineTranslationError
-            where error.isUnsupportedLanguage {
-            throw error
-        } catch {
-            return try await translateViaGoogle(text, source: source)
-        }
+        try await translateWithProvider(text, sourceCode: sourceCode).text
     }
 }
 
@@ -776,12 +815,52 @@ final class TranscriptionEngine: ObservableObject {
 
     // MARK: - 软件内智能体（规则型自检自修，不依赖外部密钥）
 
-    /// 智能体当前状态一句话（中文人话）：正常/正在修什么/需要用户做什么。
+    /// 智能体当前状态一句话（中文人话）：现在怎么样、在做什么。
     @Published private(set) var agentStatusText = "正在巡查…"
-    /// 智能体是否判定正常（主界面小点/设置卡颜色）。修不好不误报正常。
+    /// 健康评分 0~100：语言包/翻译双路/识别/抓取/共享/声音/
+    /// 评论/字幕窗综合扣分，设置栏和主界面同步显示。
+    @Published private(set) var agentHealthScore = 85
+    /// 健康状态：正常 / 注意 / 正在修复 / 需要你操作。
+    @Published private(set) var agentHealthStateText = "注意"
+    /// 原因链：不只报症状，写清「起因→影响→已采取→结果」。
+    @Published private(set) var agentReasonChainText = "正在巡查各条链路"
+    /// 需要用户做什么；没有就明确写不用管。
+    @Published private(set) var agentUserActionText = "不用管，我继续巡查"
+    /// 智能体是否判定正常。修不好不误报正常。
     @Published private(set) var agentHealthy = false
-    /// 最近修复记录（新的在前，最多 6 条）。
-    @Published private(set) var agentLog: [String] = []
+    /// 最近修复记录（新的在前，本地记住，界面显示最近 6 条）。
+    @Published private(set) var agentLog: [String] =
+        UserDefaults.standard.stringArray(forKey: "agent.repairLog") ?? []
+
+    /// 智能体长期记忆：哪类问题用哪招修好过、成功次数、
+    /// 上次尝试时间（防重启后反复弹窗）和上次有效的在线接口。
+    private struct AgentFixMemory: Codable {
+        var successes: [String: Int] = [:]
+        var lastMethod: [String: String] = [:]
+        var lastSuccessAt: [String: Double] = [:]
+        var attempts: [String: Double] = [:]
+        var preferredOnlineProvider: String?
+    }
+    private static func loadAgentMemory() -> AgentFixMemory {
+        guard let data = UserDefaults.standard.data(forKey: "agent.fixMemory"),
+              let memory = try? JSONDecoder().decode(
+                AgentFixMemory.self, from: data)
+        else { return AgentFixMemory() }
+        return memory
+    }
+    private var agentMemory = TranscriptionEngine.loadAgentMemory()
+    private var agentActiveIssueKey = ""
+    private var agentActiveFixMethod = ""
+    private var agentIssueFirstSeen: [String: Date] = [:]
+    private var agentIssueAttempts: [String: Int] = [:]
+    private var agentLastActionAt: [String: Date] = [:]
+    /// 预判指标：翻译耗时、识别置信度、原文更新间隔的最近样本。
+    private var agentTranslationLatencies: [Double] = []
+    private var agentConfidenceSamples: [Double] = []
+    private var agentCaptureIntervals: [Double] = []
+    private var agentLastCaptureTextAt: Date?
+    /// 预判到苹果路变慢后一段时间内在线先行，不等完全坏掉。
+    private var agentOnlineFirstUntil = Date.distantPast
     /// 评论/字幕窗状态由 ContentView 同步进来巡查。
     var agentScreenStatusText = ""
     var agentPipActive = false
@@ -790,10 +869,6 @@ final class TranscriptionEngine: ObservableObject {
     var onRequestLanguagePackDownload: (() -> Void)?
     var onRequestPipStart: (() -> Void)?
     private var agentTimer: Timer?
-    private var agentIssueKey = ""
-    private var agentRequestedPackCode = ""
-    private var agentLastCaptureRestartAt = Date.distantPast
-    private var agentLastPipRequestAt = Date.distantPast
     /// 界面 .translationTask 给的系统会话（苹果官方路径）：
     /// prepareTranslation 下载/确认语言包后，这个会话直接翻。
     /// 2.7 起每句新建会话真机一直超时空白；现在全软件只留
@@ -902,6 +977,8 @@ final class TranscriptionEngine: ObservableObject {
         }
         // 冷启动立刻查一次：闪退/重启后扩展可能还在跑，
         // 第一眼就要显示对，不要等音频泵或下一轮轮询。
+        OnlineTranslator.preferredProvider =
+            agentMemory.preferredOnlineProvider
         refreshBroadcastState()
         startBroadcastMonitor()
         startAgentPatrol()
@@ -954,163 +1031,497 @@ final class TranscriptionEngine: ObservableObject {
 
     private func agentRecord(_ text: String) {
         let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
+        formatter.dateFormat = "MM-dd HH:mm:ss"
         let line = "\(formatter.string(from: Date())) \(text)"
         guard agentLog.first?.hasSuffix(text) != true else { return }
         agentLog.insert(line, at: 0)
-        if agentLog.count > 6 { agentLog.removeLast(agentLog.count - 6) }
-    }
-
-    /// 智能体状态切换：问题变化才记记录；问题消失记修好了。
-    private func agentSetIssue(key: String, healthy: Bool,
-                               status: String, record: String? = nil) {
-        let previous = agentIssueKey
-        if key != previous {
-            if key.isEmpty, !previous.isEmpty {
-                agentRecord("修好了：\(status)")
-            } else if let record {
-                agentRecord(record)
-            }
-            agentIssueKey = key
+        if agentLog.count > 12 {
+            agentLog.removeLast(agentLog.count - 12)
         }
-        if status != agentStatusText { agentStatusText = status }
-        if healthy != agentHealthy { agentHealthy = healthy }
+        UserDefaults.standard.set(agentLog, forKey: "agent.repairLog")
     }
 
+    private func persistAgentMemory() {
+        if let data = try? JSONEncoder().encode(agentMemory) {
+            UserDefaults.standard.set(data, forKey: "agent.fixMemory")
+        }
+    }
+
+    /// 上次把同类问题修好的招式；没有记忆返回 nil。
+    private func agentRememberedMethod(for key: String) -> String? {
+        guard (agentMemory.successes[key] ?? 0) > 0 else { return nil }
+        return agentMemory.lastMethod[key]
+    }
+
+    /// 每招都有冷却，尝试时间记进长期记忆，软件重启后
+    /// 也不会立刻重复弹窗/重启。返回 true 才真正动手。
+    private func agentCanAct(key: String, cooldown: TimeInterval,
+                             now: Date) -> Bool {
+        if let last = agentLastActionAt[key],
+           now.timeIntervalSince(last) < cooldown {
+            return false
+        }
+        if let last = agentMemory.attempts[key].map(
+            { Date(timeIntervalSince1970: $0) }),
+           now.timeIntervalSince(last) < cooldown {
+            return false
+        }
+        agentLastActionAt[key] = now
+        agentMemory.attempts[key] = now.timeIntervalSince1970
+        agentIssueAttempts[key, default: 0] += 1
+        persistAgentMemory()
+        return true
+    }
+
+    /// 记住实际翻通的在线接口，下次同类问题直接先走它。
+    private func agentRememberOnlineProvider(_ provider: String) {
+        OnlineTranslator.preferredProvider = provider
+        guard agentMemory.preferredOnlineProvider != provider else { return }
+        agentMemory.preferredOnlineProvider = provider
+        persistAgentMemory()
+    }
+
+    private struct AgentIssue {
+        let key: String
+        let name: String
+        let priority: Int
+        let deduction: Int
+        let state: String
+        let status: String
+        let chain: String
+        let userAction: String
+        let fixMethod: String
+        let action: (() -> Void)?
+    }
+
+    /// 智能体巡查：先把所有问题找全、按影响排序、算健康分，
+    /// 只对最关键的问题动手；第一招没修好，下一轮自动换招。
     private func agentPatrolOnce() {
         let now = Date()
         let language = effectiveTranslationLanguage
         let audibleRecently = lastAudibleAt.map {
             now.timeIntervalSince($0) < 8
         } ?? false
+        var issues: [AgentIssue] = []
 
-        // 1. 共享没开：智能体开不了系统共享，如实提示用户。
+        func issueAge(_ key: String) -> TimeInterval {
+            now.timeIntervalSince(agentIssueFirstSeen[key] ?? now)
+        }
+        func attempts(_ key: String) -> Int {
+            agentIssueAttempts[key] ?? 0
+        }
+
+        if speechPermissionDenied {
+            issues.append(AgentIssue(
+                key: "speech-permission", name: "语音识别权限",
+                priority: 100, deduction: 45, state: "需要你操作",
+                status: "语音识别权限没打开，主播的话抓不到",
+                chain: "语音识别权限关闭→原文抓不到→中文出不来",
+                userAction: "去设置打开「小蟹专属」的语音识别权限",
+                fixMethod: "提示打开语音识别权限", action: nil))
+        }
         if !isBroadcastRunning {
-            agentSetIssue(
-                key: "share-off", healthy: false,
-                status: "等开始共享：点大按钮开始共享，弹窗选小蟹专属，我再接着巡查",
-                record: "发现共享没开，已提示重新开始共享")
-            return
+            issues.append(AgentIssue(
+                key: "share-off", name: "共享没开",
+                priority: 98, deduction: 42, state: "需要你操作",
+                status: "等开始共享，开始后我接着巡查和自修",
+                chain: "共享没开→收不到直播声音和画面→字幕无法工作",
+                userAction: "点大按钮开始共享，弹窗选小蟹专属",
+                fixMethod: "提示开始共享", action: nil))
         }
-        // 2. 两条翻译路都失败：多半网络，修不好如实说。
-        let selfTestFailed = translationSelfTestText.contains("自检失败")
-        if selfTestFailed, consecutiveTranslationFailures >= 2 {
-            agentSetIssue(
-                key: "translate-both-fail", healthy: false,
-                status: "苹果本机和在线翻译都没通，先检查网络；网络恢复后我会自动继续翻",
-                record: "发现两条翻译路都没通，已提示检查网络")
-            return
-        }
-        // 3. 抓取停滞：有声音但原文长时间不更新，重启识别自修。
-        if isRunning, audibleRecently, !isMusicShielded, !isProbing,
-           now.timeIntervalSince(lastTextChangeAt) > 12,
-           now.timeIntervalSince(lockedAt) > 12 || !isAutoMode {
-            if now.timeIntervalSince(agentLastCaptureRestartAt) > 25 {
-                agentLastCaptureRestartAt = now
-                restartRecognition()
-                agentSetIssue(
-                    key: "capture-stall", healthy: false,
-                    status: "主播的话抓取停住了，已自动重启识别，等新字出来",
-                    record: "发现抓取停滞，已自动重启识别")
+
+        let selfTestFailed =
+            translationSelfTestText.contains("自检失败")
+        if isBroadcastRunning, selfTestFailed,
+           consecutiveTranslationFailures >= 2 {
+            let key = "translate-both-fail"
+            let remembered = agentRememberedMethod(for: key)
+            let step = attempts(key)
+            let method: String
+            let state: String
+            let status: String
+            let userAction: String
+            var action: (() -> Void)?
+            if step >= 2, issueAge(key) > 45 {
+                method = "提示检查网络和手动下载语言包"
+                state = "需要你操作"
+                status = "两条翻译路换过接口还是没通，多半是网络或语言包"
+                userAction = "先检查网络；再到设置→翻译→已下载的语言，下载\(language.displayName)和简体中文"
             } else {
-                agentSetIssue(
-                    key: "capture-stall", healthy: false,
-                    status: "抓取刚重启过，还在等主播新话；一直没字就检查 TikTok 声音",
-                    record: nil)
+                // 分级自修：先换上次有效/备用接口重测，
+                // 还不行下一轮换另一接口重测。
+                // 第一招先走备用接口（或上次有效的接口顺序），
+                // 还不行第二招换回主接口重测。
+                let target = step == 0
+                    ? OnlineTranslator.providerBackup
+                    : OnlineTranslator.providerPrimary
+                _ = remembered
+                method = "换\(target)重测翻译"
+                state = "正在修复"
+                status = "苹果本机和在线翻译都没通，正在换\(target)重测"
+                userAction = "不用管，我先换接口修"
+                action = { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 20,
+                                           now: Date())
+                    else { return }
+                    self.agentRememberOnlineProvider(target)
+                    self.agentOnlineFirstUntil =
+                        Date().addingTimeInterval(180)
+                    self.runTranslationSelfTest()
+                }
             }
-            return
+            issues.append(AgentIssue(
+                key: key, name: "翻译双路没通",
+                priority: 92, deduction: 35, state: state,
+                status: status,
+                chain: "苹果本机翻译没通→在线翻译也没通→中文停住→\(method)",
+                userAction: userAction, fixMethod: method,
+                action: action))
         }
-        // 4. 识别语言疑似认错：低置信/文本判成别的语言攒多了，
-        //    解锁重探（与 checkRelock 同向，智能体提前一档动手）。
-        if isAutoMode, lockedLanguage != nil,
-           now.timeIntervalSince(lockedAt) > 12,
-           lowConfidenceStreak >= 6 || languageMismatchStreak >= 3 {
-            unlockAndReprobe(reason: "智能体发现语言可能认错，重新自动识别")
-            agentSetIssue(
-                key: "language-wrong", healthy: false,
-                status: "识别语言可能认错了，已自动解锁重新识别",
-                record: "发现识别语言可能认错，已解锁重探")
-            return
+
+        // 抓取停滞与预判：间隔连续变长就提前重启，
+        // 不等原文彻底停更 12 秒。
+        let captureGap = now.timeIntervalSince(lastTextChangeAt)
+        let captureStalled = isRunning && audibleRecently
+            && !isMusicShielded && !isProbing
+            && captureGap > 12
+            && (now.timeIntervalSince(lockedAt) > 12 || !isAutoMode)
+        let captureSlowing = isRunning && audibleRecently
+            && !isMusicShielded && !isProbing
+            && Self.isLengthening(agentCaptureIntervals)
+            && captureGap > 7
+            && (now.timeIntervalSince(lockedAt) > 12 || !isAutoMode)
+        if isBroadcastRunning, captureStalled || captureSlowing {
+            let key = "capture-stall"
+            let remembered = agentRememberedMethod(for: key)
+            let useReprobeFirst = remembered?.contains("重探") == true
+            let escalate = attempts(key) >= 1 && issueAge(key) > 30
+            let useReprobe = isAutoMode
+                && (useReprobeFirst || escalate)
+            let method = useReprobe
+                ? "解锁换梯队重新识别" : "重启识别抓取"
+            issues.append(AgentIssue(
+                key: key,
+                name: captureStalled ? "抓取停滞" : "抓取变慢",
+                priority: captureStalled ? 88 : 62,
+                deduction: captureStalled ? 30 : 14,
+                state: "正在修复",
+                status: captureStalled
+                    ? "主播的话抓取停住了，正在\(method)"
+                    : "预判抓取在变慢，已提前\(method)，不等它停住",
+                chain: captureStalled
+                    ? "有声音但原文长时间不更新→识别通道可能死了→\(method)→等新字恢复"
+                    : "原文更新间隔连续变长→抓取可能要停→提前\(method)",
+                userAction: "不用管，我先修；一直没字再确认 TikTok 有声音",
+                fixMethod: method,
+                action: { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 25,
+                                           now: Date())
+                    else { return }
+                    if useReprobe {
+                        self.unlockAndReprobe(
+                            reason: "智能体发现抓取异常，换梯队重新识别")
+                    } else {
+                        self.restartRecognition()
+                    }
+                }))
         }
-        // 5. 语言包没下好：自动切在线翻（竞速已保证），
-        //    并自动触发一次下载；用户没点下载就不反复弹窗，
-        //    如实写需要点「下载语言包」。
-        if !languagePackReady, !languagePackDownloading {
-            let code = language.translationCode
-            if agentRequestedPackCode != code {
-                agentRequestedPackCode = code
-                onRequestLanguagePackDownload?()
-                agentSetIssue(
-                    key: "pack-\(code)", healthy: false,
-                    status: "语言包没下好（\(language.displayName)→中文），已自动切在线翻译，正在触发下载，弹窗出现时点下载",
-                    record: "发现语言包没下好，已切在线翻译并触发下载")
-            } else if onlineTranslationOK {
-                agentSetIssue(
-                    key: "pack-\(code)", healthy: false,
-                    status: "语言包还没下好（\(language.displayName)→中文），现在用在线翻译字幕正常；想恢复本机翻译，点检查里的「下载语言包」",
-                    record: nil)
+
+        // 识别语言认错与置信度预判：置信度连续走低就提前重探。
+        let confidenceFalling =
+            Self.isFalling(agentConfidenceSamples)
+            && (agentConfidenceSamples.last ?? 1) < 0.45
+        let languageWrong = isAutoMode && lockedLanguage != nil
+            && now.timeIntervalSince(lockedAt) > 12
+            && (lowConfidenceStreak >= 6
+                || languageMismatchStreak >= 3)
+        let languageRisk = isAutoMode && lockedLanguage != nil
+            && now.timeIntervalSince(lockedAt) > 12
+            && confidenceFalling
+            && (lowConfidenceStreak >= 3
+                || languageMismatchStreak >= 2
+                || (agentConfidenceSamples.last ?? 1) < 0.35)
+        if isBroadcastRunning, languageWrong || languageRisk {
+            let key = "language-wrong"
+            issues.append(AgentIssue(
+                key: key,
+                name: languageWrong ? "语言可能认错" : "识别置信度走低",
+                priority: languageWrong ? 84 : 58,
+                deduction: languageWrong ? 25 : 12,
+                state: "正在修复",
+                status: languageWrong
+                    ? "识别语言可能认错了，已解锁重新识别"
+                    : "预判识别置信度连续走低，已提前重新识别",
+                chain: languageWrong
+                    ? "锁定语言后连续低置信/文本判成别的语言→可能换主播或锁错→解锁重探→翻译源语言跟着纠正"
+                    : "识别置信度连续变低→可能要认错语言→提前解锁重探",
+                userAction: "不用管，我自动重新识别",
+                fixMethod: "解锁重新自动识别",
+                action: { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 30,
+                                           now: Date())
+                    else { return }
+                    self.unlockAndReprobe(
+                        reason: "智能体发现语言可能认错，重新自动识别")
+                }))
+        }
+
+        // 翻译延迟预判：连续变长就在线先行并记住快接口。
+        let latencyRising = Self.isLengthening(agentTranslationLatencies)
+            && (agentTranslationLatencies.last ?? 0) > 2.2
+        if isBroadcastRunning, latencyRising,
+           now >= agentOnlineFirstUntil {
+            let key = "translation-latency"
+            issues.append(AgentIssue(
+                key: key, name: "翻译延迟变长",
+                priority: 60, deduction: 12, state: "正在修复",
+                status: "预判翻译在变慢，已切在线翻译先行",
+                chain: "翻译耗时连续变长→中文可能跟不上→在线翻译先行→谁先回用谁",
+                userAction: "不用管，我提前切了兜底",
+                fixMethod: "在线翻译先行",
+                action: { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 60,
+                                           now: Date())
+                    else { return }
+                    self.agentOnlineFirstUntil =
+                        Date().addingTimeInterval(180)
+                }))
+        }
+
+        if isBroadcastRunning, languagePackDownloading {
+            issues.append(AgentIssue(
+                key: "pack-downloading", name: "语言包下载中",
+                priority: 48, deduction: 8, state: "正在修复",
+                status: "语言包下载中（\(language.displayName)→中文），先用在线翻译",
+                chain: "语言包正在下载→苹果本机暂时不能翻→在线翻译先顶上→中文不中断",
+                userAction: "弹窗出现时点下载，其余不用管",
+                fixMethod: "在线翻译兜底等语言包",
+                action: nil))
+        } else if isBroadcastRunning, !languagePackReady {
+            let key = "pack-\(language.translationCode)"
+            let remembered = agentRememberedMethod(for: key)
+            let manualFirst = remembered?.contains("手动") == true
+            let triedDownload = attempts(key) >= 1
+                || agentMemory.attempts[key] != nil
+            let manualPath =
+                "设置→翻译→已下载的语言，下载\(language.displayName)和简体中文"
+            let method: String
+            let state: String
+            let status: String
+            let userAction: String
+            var action: (() -> Void)?
+            if manualFirst || (triedDownload && issueAge(key) > 60) {
+                method = "提示手动下载语言包"
+                state = onlineTranslationOK ? "注意" : "需要你操作"
+                status = onlineTranslationOK
+                    ? "语言包还没下好，现在用在线翻译，中文正常"
+                    : "语言包没下好，在线也还没测通，需要手动下载"
+                userAction = onlineTranslationOK
+                    ? "不用管；想恢复本机翻译可去\(manualPath)"
+                    : "去\(manualPath)"
             } else {
-                agentSetIssue(
-                    key: "pack-\(code)", healthy: false,
-                    status: "语言包没下好（\(language.displayName)→中文），在线也还没测通；点检查里的「下载语言包」，弹窗出现时点下载",
-                    record: nil)
+                method = "触发语言包下载并切在线翻译"
+                state = "正在修复"
+                status = "语言包没下好（\(language.displayName)→中文），已切在线翻译并触发下载"
+                userAction = "弹窗出现时点下载，其余不用管"
+                action = { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 600,
+                                           now: Date())
+                    else { return }
+                    self.agentOnlineFirstUntil =
+                        Date().addingTimeInterval(300)
+                    self.onRequestLanguagePackDownload?()
+                }
             }
-            return
+            issues.append(AgentIssue(
+                key: key, name: "语言包没下好",
+                priority: onlineTranslationOK ? 55 : 78,
+                deduction: onlineTranslationOK ? 12 : 25,
+                state: state, status: status,
+                chain: "语言包没下好→苹果翻译超时→已切在线翻译→\(onlineTranslationOK ? "中文恢复" : "等在线测通或语言包下好")",
+                userAction: userAction, fixMethod: method,
+                action: action))
         }
-        if languagePackDownloading {
-            agentSetIssue(
-                key: "pack-downloading", healthy: false,
-                status: "语言包下载中（\(language.displayName)→中文），这段时间先用在线翻译，弹窗出现时点下载",
-                record: "语言包下载中，先用在线翻译兜底")
-            return
+
+        if isBroadcastRunning,
+           agentScreenStatusText.contains("没通") {
+            let key = "screen-fail"
+            let step = attempts(key)
+            let target = step % 2 == 0
+                ? OnlineTranslator.providerBackup
+                : OnlineTranslator.providerPrimary
+            let method = step >= 2
+                ? "提示检查网络" : "换\(target)重试评论翻译"
+            issues.append(AgentIssue(
+                key: key, name: "评论翻译没通",
+                priority: 42, deduction: 15,
+                state: step >= 2 ? "需要你操作" : "正在修复",
+                status: step >= 2
+                    ? "评论翻译换过接口还是没通，多半是网络"
+                    : "屏幕评论翻译没通，正在换\(target)重试",
+                chain: "评论在线翻译没通→评论先显示原文→\(method)→主播翻译不受影响",
+                userAction: step >= 2
+                    ? "检查网络，恢复后我会自动继续翻评论"
+                    : "不用管，我自动重试",
+                fixMethod: method,
+                action: step >= 2 ? nil : { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 25,
+                                           now: Date())
+                    else { return }
+                    self.agentRememberOnlineProvider(target)
+                    self.runTranslationSelfTest()
+                }))
         }
-        // 6. 评论翻译没通：在线会自动重试，如实显示不误报。
-        if agentScreenStatusText.contains("没通") {
-            agentSetIssue(
-                key: "screen-fail", healthy: false,
-                status: "屏幕评论翻译没通，在线会自动重试；主播翻译不受影响，先检查网络",
-                record: "发现评论翻译没通，已在自动重试")
-            return
+
+        if isBroadcastRunning, agentPipUserClosed, !agentPipActive {
+            issues.append(AgentIssue(
+                key: "pip-manual-closed", name: "字幕窗手动关闭",
+                priority: 18, deduction: 8, state: "注意",
+                status: "字幕窗是你手动关的，我不自动开",
+                chain: "你手动关了字幕窗→我尊重不自动开→翻译本身继续跑",
+                userAction: "想看字幕时点「飘出字幕窗」或「打开 TikTok」",
+                fixMethod: "尊重手动关闭", action: nil))
+        } else if isBroadcastRunning, !agentPipActive {
+            let key = "pip-not-active"
+            let step = attempts(key)
+            issues.append(AgentIssue(
+                key: key, name: "字幕窗没飘出",
+                priority: 38, deduction: 18,
+                state: step >= 2 ? "需要你操作" : "正在修复",
+                status: step >= 2
+                    ? "字幕窗自动请求过还是没飘出来"
+                    : "字幕窗没飘出来，正在自动请求飘出",
+                chain: "共享开着但字幕窗没飘出→TikTok 上看不到字幕→自动请求飘出",
+                userAction: step >= 2
+                    ? "点「飘出字幕窗」手动带窗过去"
+                    : "不用管，我先自动飘窗",
+                fixMethod: "自动请求飘出字幕窗",
+                action: step >= 2 ? nil : { [weak self] in
+                    guard let self,
+                          self.agentCanAct(key: key, cooldown: 25,
+                                           now: Date())
+                    else { return }
+                    self.onRequestPipStart?()
+                }))
         }
-        // 7. 字幕窗：用户手动关的尊重不自动开；没手动关却没飘出，
-        //    自动请求飘出（25 秒冷却防连环请求）。
-        if agentPipUserClosed, !agentPipActive {
-            agentSetIssue(
-                key: "pip-manual-closed", healthy: true,
-                status: "字幕窗是你手动关的，我不自动开；点「飘出字幕窗」或「打开 TikTok」带窗过去",
-                record: nil)
-            return
+
+        if isBroadcastRunning, !audibleRecently,
+           originalText.isEmpty, !isMusicShielded {
+            issues.append(AgentIssue(
+                key: "no-audio", name: "没听到声音",
+                priority: 34, deduction: 15, state: "需要你操作",
+                status: "共享开着但没听到声音",
+                chain: "共享连接正常→没收到直播声音→没有原文可翻",
+                userAction: "进 TikTok 直播间确认有声音、没静音",
+                fixMethod: "提示检查 TikTok 声音", action: nil))
         }
-        if !agentPipActive {
-            if now.timeIntervalSince(agentLastPipRequestAt) > 25 {
-                agentLastPipRequestAt = now
-                onRequestPipStart?()
-                agentSetIssue(
-                    key: "pip-not-active", healthy: false,
-                    status: "字幕窗没飘出来，已自动请求飘出",
-                    record: "发现字幕窗没飘出，已自动请求飘出")
-            } else {
-                agentSetIssue(
-                    key: "pip-not-active", healthy: false,
-                    status: "字幕窗还没飘出来，刚请求过，再等一下；不行点「飘出字幕窗」",
-                    record: nil)
+        if isBroadcastRunning, isAutoMode, lockedLanguage == nil,
+           audibleRecently {
+            issues.append(AgentIssue(
+                key: "language-probing", name: "自动识别中",
+                priority: 22, deduction: 6, state: "注意",
+                status: "正在自动识别主播语言，暂定\(language.displayName)",
+                chain: "还没锁定语言→先用暂定语言出字幕→证据够了自动锁定",
+                userAction: "不用管，我自动识别",
+                fixMethod: "自动探测锁定语言", action: nil))
+        }
+        if isBroadcastRunning, isMusicShielded {
+            issues.append(AgentIssue(
+                key: "music-shielded", name: "背景音乐屏蔽中",
+                priority: 12, deduction: 3, state: "注意",
+                status: "正在屏蔽背景音乐，主播开口立刻恢复翻译",
+                chain: "识别到背景音乐→不翻歌词→主播说话立刻解除屏蔽",
+                userAction: "不用管",
+                fixMethod: "屏蔽背景音乐", action: nil))
+        }
+
+        issues.sort { $0.priority > $1.priority }
+        let currentKeys = Set(issues.map(\.key))
+        for issue in issues where agentIssueFirstSeen[issue.key] == nil {
+            agentIssueFirstSeen[issue.key] = now
+        }
+        // 上一轮最关键的问题这轮消失了：记为修好，
+        // 把当时用的招式写进长期记忆，下次直接用。
+        if !agentActiveIssueKey.isEmpty,
+           !currentKeys.contains(agentActiveIssueKey) {
+            let fixedKey = agentActiveIssueKey
+            if !agentActiveFixMethod.isEmpty {
+                agentMemory.successes[fixedKey, default: 0] += 1
+                agentMemory.lastMethod[fixedKey] = agentActiveFixMethod
+                agentMemory.lastSuccessAt[fixedKey] =
+                    now.timeIntervalSince1970
+                persistAgentMemory()
+                agentRecord(
+                    "修好了：\(agentActiveFixMethod)有效，已记住")
             }
+            agentIssueFirstSeen.removeValue(forKey: fixedKey)
+            agentIssueAttempts.removeValue(forKey: fixedKey)
+        }
+        for key in Array(agentIssueFirstSeen.keys)
+        where !currentKeys.contains(key) {
+            agentIssueFirstSeen.removeValue(forKey: key)
+            agentIssueAttempts.removeValue(forKey: key)
+        }
+
+        let score = max(0, min(100,
+            100 - issues.reduce(0) { $0 + $1.deduction }))
+        if score != agentHealthScore { agentHealthScore = score }
+
+        guard let top = issues.first else {
+            let route = onlineTranslationOK && !languagePackReady
+                ? "在线翻译" : "苹果本机翻译"
+            agentActiveIssueKey = ""
+            agentActiveFixMethod = ""
+            agentHealthStateText = "正常"
+            agentHealthy = true
+            agentStatusText =
+                "一切正常：\(detectedLanguageText)，\(route)通，字幕窗飘着，我继续巡查"
+            agentReasonChainText =
+                "共享、声音、识别、翻译、评论、字幕窗都正常"
+            agentUserActionText = "不用管，我继续巡查"
             return
         }
-        // 8. 没声音：提示查 TikTok，不误报正常。
-        if !audibleRecently, originalText.isEmpty, !isMusicShielded {
-            agentSetIssue(
-                key: "no-audio", healthy: false,
-                status: "共享开着但没听到声音，进 TikTok 直播间确认有声音、没静音",
-                record: "发现没声音，已提示检查 TikTok 声音")
-            return
+
+        if top.key != agentActiveIssueKey
+            || top.fixMethod != agentActiveFixMethod {
+            let remembered = agentRememberedMethod(for: top.key)
+            agentRecord(remembered == top.fixMethod
+                ? "发现\(top.name)，用上次有效的办法：\(top.fixMethod)"
+                : "发现\(top.name)，先用：\(top.fixMethod)")
         }
-        // 9. 全部正常：写清当前语言和翻译路线，不空报。
-        let route = onlineTranslationOK && !languagePackReady
-            ? "在线翻译" : "苹果本机翻译"
-        agentSetIssue(
-            key: "", healthy: true,
-            status: "一切正常：\(detectedLanguageText)，\(route)通，字幕窗飘着，我继续巡查")
+        agentActiveIssueKey = top.key
+        agentActiveFixMethod = top.fixMethod
+        agentHealthStateText = top.state
+        agentHealthy = top.state == "正常"
+        let queued = issues.dropFirst().map(\.name)
+        agentStatusText = queued.isEmpty
+            ? top.status
+            : "\(top.status)（另外\(queued.count)个问题排队：\(queued.joined(separator: "、"))）"
+        agentReasonChainText = top.chain
+        agentUserActionText = top.userAction
+        // 只对最关键的问题动手，其余排队等下一轮，
+        // 避免同时重启识别、换语言、弹窗互相打架。
+        top.action?()
+    }
+
+    /// 最近样本是否连续变长（预判用）：至少 3 个且一路上升。
+    private static func isLengthening(_ samples: [Double]) -> Bool {
+        let recent = Array(samples.suffix(4))
+        guard recent.count >= 3 else { return false }
+        return zip(recent, recent.dropFirst()).allSatisfy { $0 < $1 }
+    }
+
+    /// 最近样本是否连续变低（识别置信度预判用）。
+    private static func isFalling(_ samples: [Double]) -> Bool {
+        let recent = Array(samples.suffix(4))
+        guard recent.count >= 3 else { return false }
+        return zip(recent, recent.dropFirst()).allSatisfy { $0 > $1 }
     }
 
     /// 界面 .translationTask 准备好语言包后把系统会话交过来。
@@ -1169,13 +1580,15 @@ final class TranscriptionEngine: ObservableObject {
                     return .failure(error)
                 }
             }()
-            async let onlineOutcome: Result<(String, Double), Error> = {
+            async let onlineOutcome: Result<(String, Double, String), Error> = {
                 let started = Date()
                 do {
-                    let translated = try await OnlineTranslator.translate(
-                        testText, sourceCode: testCode)
-                    return .success((translated,
-                                     Date().timeIntervalSince(started)))
+                    let result = try await OnlineTranslator
+                        .translateWithProvider(
+                            testText, sourceCode: testCode)
+                    return .success((result.text,
+                                     Date().timeIntervalSince(started),
+                                     result.provider))
                 } catch {
                     return .failure(error)
                 }
@@ -1208,11 +1621,12 @@ final class TranscriptionEngine: ObservableObject {
                     "苹果本机没通（\(Self.shortTranslationError(error))）")
             }
             switch online {
-            case .success(let (translated, elapsed)):
+            case .success(let (translated, elapsed, provider)):
                 anyOK = true
                 self.onlineTranslationOK = true
+                self.agentRememberOnlineProvider(provider)
                 parts.append(
-                    "在线翻译通（\(testLanguage.displayName)→中文，Hello → \(translated)，\(String(format: "%.1f", elapsed)) 秒）")
+                    "\(provider)通（\(testLanguage.displayName)→中文，Hello → \(translated)，\(String(format: "%.1f", elapsed)) 秒）")
             case .failure(let error):
                 self.onlineTranslationOK = false
                 parts.append(
@@ -1982,6 +2396,15 @@ final class TranscriptionEngine: ObservableObject {
         lane.bestText = text
         lane.lastCallbackAt = Date()
         lane.lastRealConfidence = confidences.isEmpty ? nil : avgConfidence
+        // 智能体预判样本：只记锁定/手动那一路的真实置信度，
+        // 探测多路乱字不进样本，免得误判置信度走低。
+        if !isProbing, !confidences.isEmpty, text.count >= 6 {
+            agentConfidenceSamples.append(avgConfidence)
+            if agentConfidenceSamples.count > 12 {
+                agentConfidenceSamples.removeFirst(
+                    agentConfidenceSamples.count - 12)
+            }
+        }
         // 常见语言优先：英文最常见给加权；马来/印尼与英文同为
         // 拉丁字母，英文主播时这两路最容易挤出乱字抢暂定/锁定，
         // 略降权。识别与翻译源语言始终同源（暂定/锁定单一事实源）。
@@ -2567,8 +2990,22 @@ final class TranscriptionEngine: ObservableObject {
         // 自动换句：入参是整段累积文本，先切出当前这一句，
         // 显示和翻译都只用它，旧句不再堆着、也不反复重翻长串。
         if text != lastFullRecognizedText || isSilenceClearedText {
+            let changedAt = Date()
+            // 智能体预判样本：原文更新间隔。只记 0.2~30 秒的
+            // 真实间隔，停顿太久/连发回调不污染趋势。
+            if let previous = agentLastCaptureTextAt {
+                let interval = changedAt.timeIntervalSince(previous)
+                if interval >= 0.2, interval <= 30 {
+                    agentCaptureIntervals.append(interval)
+                    if agentCaptureIntervals.count > 12 {
+                        agentCaptureIntervals.removeFirst(
+                            agentCaptureIntervals.count - 12)
+                    }
+                }
+            }
+            agentLastCaptureTextAt = changedAt
             lastFullRecognizedText = text
-            lastTextChangeAt = Date()
+            lastTextChangeAt = changedAt
             silenceClearedText = ""
         }
         // 锁定后源语言以锁定为准：旧通道/暂定路的晚到回调
@@ -2755,8 +3192,11 @@ final class TranscriptionEngine: ObservableObject {
                 }
             }
             Task { @MainActor [weak self] in
-                if session != nil {
-                    // 苹果 1.5 秒没回才并行在线；苹果先失败立刻接上。
+                if session != nil,
+                   Date() >= (self?.agentOnlineFirstUntil ?? .distantPast),
+                   self?.languagePackReady == true {
+                    // 正常时苹果 1.5 秒没回才并行在线；
+                    // 智能体预判变慢或语言包没下好时在线立刻先行。
                     let deadline = Date().addingTimeInterval(1.5)
                     while Date() < deadline, !box.appleFailed {
                         try? await Task.sleep(nanoseconds: 50_000_000)
@@ -2775,9 +3215,10 @@ final class TranscriptionEngine: ObservableObject {
                         return
                     }
                     do {
-                        let translated = try await OnlineTranslator
-                            .translate(text, sourceCode: code)
-                        box.success(translated, route: "在线")
+                        let result = try await OnlineTranslator
+                            .translateWithProvider(
+                                text, sourceCode: code)
+                        box.success(result.text, route: result.provider)
                         return
                     } catch {
                         lastError = error
@@ -2821,6 +3262,8 @@ final class TranscriptionEngine: ObservableObject {
         countFailure: Bool = true,
         route: String = ""
     ) {
+        let translationElapsed =
+            Date().timeIntervalSince(translateInFlightSince)
         translateInFlightSource = nil
         // 翻译途中用户关掉主播翻译：结果直接丢弃，不盖关闭提示，
         // 也不再接着翻排队句。
@@ -2841,7 +3284,19 @@ final class TranscriptionEngine: ObservableObject {
             lastTranslationError = ""
             consecutiveTranslationFailures = 0
             translationHintText = ""
-            if route == "在线" { onlineTranslationOK = true }
+            // 智能体预判样本 + 接口记忆：耗时连续变长就提前
+            // 在线先行；实际翻通的接口记下来下次先走它。
+            if translationElapsed >= 0.05, translationElapsed <= 30 {
+                agentTranslationLatencies.append(translationElapsed)
+                if agentTranslationLatencies.count > 12 {
+                    agentTranslationLatencies.removeFirst(
+                        agentTranslationLatencies.count - 12)
+                }
+            }
+            if route.hasPrefix("在线") {
+                onlineTranslationOK = true
+                agentRememberOnlineProvider(route)
+            }
             translationDiagnosticText = route.isEmpty
                 ? "主播翻译正常（\(language.displayName)→中文）"
                 : "主播翻译正常（\(route)，\(language.displayName)→中文）"
