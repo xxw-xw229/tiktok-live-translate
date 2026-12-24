@@ -23,6 +23,8 @@ struct ContentView: View {
     @State private var recentLanguageIDs: [String] =
         UserDefaults.standard.stringArray(forKey: "settings.recentLanguages") ?? []
     @State private var translationConfig: TranslationSession.Configuration?
+    @State private var preparedSourceCode = ""
+    @State private var preparePackTask: Task<Void, Never>?
     @State private var broadcastWasRunning = false
     @State private var autoOpenedThisBroadcast = false
     /// 冷启动只认第一次 onAppear：共享+翻译都在跑就自动飘窗，
@@ -127,7 +129,7 @@ struct ContentView: View {
             pip.update(
                 original: engine.originalText,
                 translated: engine.speechTranslationEnabled
-                    ? "" : engine.translatedText
+                    ? engine.translatedText : ""
             )
             if !screenTextEnabled { pip.updateScreen(lines: []) }
             // 冷启动/闪退重启后扩展可能还在跑：立刻查一次并同步界面，
@@ -187,6 +189,11 @@ struct ContentView: View {
             updateLanguageLabel()
             prepareLanguagePack()
         }
+        .onChange(of: engine.isLanguageLocked) { _, locked in
+            // 一锁定立刻准备锁定语言的包，不等防抖，
+            // 防系统会话还停在暂定语言（如马来文）上。
+            if locked { prepareLanguagePack() }
+        }
         .onChange(of: screenEngine.lines) { _, lines in
             pip.updateScreen(lines: screenTextEnabled ? lines : [])
             // 评论朗读默认关；开着且评论翻译没关才读最新一条。
@@ -200,6 +207,7 @@ struct ContentView: View {
         }
         // 首次使用时触发系统下载语言包，并把状态显示出来，不吞错误。
         .translationTask(translationConfig) { session in
+            let sourceCode = preparedSourceCode
             await MainActor.run {
                 engine.languagePackText = "语言包检查/下载中…（第一次要联网等一会儿）"
             }
@@ -210,6 +218,19 @@ struct ContentView: View {
                 await MainActor.run {
                     engine.languagePackText = "翻译语言包没就绪：联网后再选一次语言"
                 }
+            }
+            // 把系统会话交给引擎主播翻译直接用，并保持任务存活：
+            // 任务一结束会话就失效。配置变化时旧任务被取消，
+            // 凭代次清掉旧会话，新任务交新会话。
+            let generation = await MainActor.run {
+                engine.setTaskTranslationSession(session,
+                                                 sourceCode: sourceCode)
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            await MainActor.run {
+                engine.clearTaskTranslationSession(generation: generation)
             }
         }
         .onChange(of: engine.translatedText) { _, _ in
@@ -226,6 +247,7 @@ struct ContentView: View {
         .onChange(of: engine.isBroadcastRunning) { _, running in
             if running {
                 broadcastWasRunning = true
+                engine.runTranslationSelfTest()
                 // 闪退/重启后共享还在跑、引擎没启动：自动恢复听声音
                 // （用户亲手停过翻译则不自动开，状态行会提示点重新开始）。
                 if !engine.isRunning, !engine.userStoppedTranslation {
@@ -746,7 +768,7 @@ struct ContentView: View {
                     pip.update(
                         original: "",
                         translated: engine.speechTranslationEnabled
-                            ? "" : engine.translatedText
+                            ? engine.translatedText : ""
                     )
                     // 重新开翻译小窗自动打开（停过再开也要飘，
                     // 不只第一次共享时飘）。明确操作，清手动关闭。
@@ -1116,9 +1138,18 @@ struct ContentView: View {
                 hint: engine.languagePackText
             ),
             CheckItem(
+                title: "翻译自检",
+                ok: engine.translationSelfTestText.contains("成功"),
+                hint: engine.translationSelfTestText
+            ),
+            CheckItem(
                 title: "主播翻译",
+                // 红叉与文案必须一致：有错误就显示错误原因，
+                // 绝不红叉配「主播翻译正常」旧文案（真机截图）。
                 ok: engine.lastTranslationError.isEmpty,
-                hint: engine.translationDiagnosticText
+                hint: engine.lastTranslationError.isEmpty
+                    ? engine.translationDiagnosticText
+                    : engine.lastTranslationError
             ),
             CheckItem(
                 title: "共享连接（扩展心跳）",
@@ -1153,8 +1184,11 @@ struct ContentView: View {
             ),
             CheckItem(
                 title: "屏幕评论翻译（评论/标题）",
+                // 状态说语言包没就绪/超时就不能打绿勾自相矛盾。
                 ok: screenTextEnabled
-                    && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty),
+                    && (screenEngine.lastLineCount > 0 || !screenEngine.lines.isEmpty)
+                    && !screenEngine.statusText.contains("没就绪")
+                    && !screenEngine.statusText.contains("超时"),
                 hint: screenTextEnabled
                     ? screenEngine.statusText
                     : "已关闭，在上面开关里打开（默认开）"
@@ -1306,13 +1340,27 @@ struct ContentView: View {
 
     private func prepareLanguagePack() {
         // 自动模式准备当前锁定/暂定语言的包，手动模式准备手动语言的包。
-        let language = autoLanguage
-            ? engine.activeLanguage
-            : SourceLanguage.by(id: selectedLanguageID)
-        translationConfig = TranslationSession.Configuration(
-            source: Locale.Language(identifier: language.translationCode),
-            target: Locale.Language(identifier: "zh-Hans")
-        )
+        // 去重+防抖：探测期暂定语言来回跳时不反复重置配置——
+        // 每重置一次 .translationTask 就取消重跑、prepareTranslation
+        // 重新来，语言包永远准备不完、会话反复失效（翻译空白帮凶）。
+        // 单一事实源：永远准备引擎当前生效语言的包
+        // （自动=锁定优先、手动=手动语言），不另算一份。
+        let language = engine.effectiveTranslationLanguage
+        let code = language.translationCode
+        guard code != preparedSourceCode else { return }
+        preparePackTask?.cancel()
+        // 已锁定/手动：立刻准备，不防抖；探测暂定才防抖防跳。
+        let delay: UInt64 = (engine.isLanguageLocked || !autoLanguage)
+            ? 0 : 1_500_000_000
+        preparePackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, code != preparedSourceCode else { return }
+            preparedSourceCode = code
+            translationConfig = TranslationSession.Configuration(
+                source: Locale.Language(identifier: code),
+                target: Locale.Language(identifier: "zh-Hans")
+            )
+        }
     }
 }
 

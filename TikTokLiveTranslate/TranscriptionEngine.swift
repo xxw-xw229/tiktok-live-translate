@@ -305,8 +305,28 @@ final class TranscriptionEngine: ObservableObject {
     @Published private(set) var recognitionStateText: String = "识别未启动"
     /// 自动识别状态：自动识别中…/已锁定：英文→中文/手动：英文→中文。
     @Published private(set) var detectedLanguageText: String = "自动识别中…"
-    /// 当前生效语言（锁定或手动），界面更新字幕窗标签和语言包用。
+    /// 当前生效语言（单一事实源）：手动=手动语言；自动=锁定语言优先，
+    /// 没锁定时才用探测暂定语言。识别、送翻、语言包准备、诊断文案
+    /// 全部只认它（经 refreshActiveLanguage 统一刷新），暂定语言
+    /// 绝不许覆盖已锁定语言——真机截图识别锁定英文、翻译却在用
+    /// 马来文，就是暂定路把 activeLanguage 顶掉后各处各用各的。
     @Published private(set) var activeLanguage: SourceLanguage = .fallback
+    /// 是否已锁定语言（界面准备语言包时锁定语言不等防抖、立刻准备）。
+    @Published private(set) var isLanguageLocked = false
+    /// 探测期暂定语言（领先路）：只在没锁定时生效，锁定后作废。
+    private var provisionalLanguage: SourceLanguage?
+    /// 主播翻译实际源语言：锁定后永远是锁定语言。
+    var effectiveTranslationLanguage: SourceLanguage {
+        if !isAutoMode { return sourceLanguage }
+        return lockedLanguage ?? provisionalLanguage ?? sourceLanguage
+    }
+    /// 统一刷新 activeLanguage/isLanguageLocked，禁止各处直接赋值。
+    private func refreshActiveLanguage() {
+        let next = effectiveTranslationLanguage
+        if next.id != activeLanguage.id { activeLanguage = next }
+        let locked = isAutoMode && lockedLanguage != nil
+        if locked != isLanguageLocked { isLanguageLocked = locked }
+    }
     /// 扩展心跳诊断：已连接（x 秒前）/未连接。
     @Published private(set) var heartbeatText: String = "共享未连接"
     /// 最近几句字幕，新的在最上面，最多留 20 句。
@@ -411,7 +431,7 @@ final class TranscriptionEngine: ObservableObject {
             SharedConfig.sharedDefaults?.set(sourceLanguage.id, forKey: SharedConfig.sourceLanguageKey)
             guard oldValue.id != sourceLanguage.id else { return }
             if !isAutoMode {
-                activeLanguage = sourceLanguage
+                refreshActiveLanguage()
                 detectedLanguageText = "手动：\(sourceLanguage.displayName)→中文"
                 if isRunning { restartRecognition() }
             }
@@ -458,6 +478,17 @@ final class TranscriptionEngine: ObservableObject {
     @Published private(set) var translationHintText = ""
     /// 主播翻译诊断一行：设置检查里可见，含锁定语言和连败次数。
     @Published private(set) var translationDiagnosticText = "主播翻译：还没翻过"
+    /// 翻译自检结果：启动/开始共享时自动翻一句英文测试句，
+    /// 设置检查里一眼能看到成功译文或失败原因，方便截图定位。
+    @Published private(set) var translationSelfTestText = "翻译自检：还没跑"
+    private var selfTestRunning = false
+    /// 界面 .translationTask 给的系统会话（苹果官方路径）：
+    /// prepareTranslation 下载/确认语言包后，这个会话直接翻。
+    /// 2.7 起只靠 installedSource 新建会话真机一直超时空白，
+    /// 现在主播翻译优先走这个会话，installedSource 只作兜底。
+    private var taskTranslationSession: TranslationSession?
+    private var taskTranslationSourceCode = ""
+    private var taskSessionGeneration = 0
     /// 翻译任务代次：看门狗强清卡死在途后，旧任务晚到结果作废，
     /// 不许它把新在途标记清掉。
     private var translationGeneration = 0
@@ -593,6 +624,73 @@ final class TranscriptionEngine: ObservableObject {
         refreshBroadcastState()
     }
 
+    /// 界面 .translationTask 准备好语言包后把系统会话交过来。
+    /// 返回代次，旧任务取消时凭代次清掉，不误清新会话。
+    func setTaskTranslationSession(_ session: TranslationSession,
+                                   sourceCode: String) -> Int {
+        taskSessionGeneration += 1
+        taskTranslationSession = session
+        taskTranslationSourceCode = sourceCode
+        runTranslationSelfTest()
+        return taskSessionGeneration
+    }
+
+    func clearTaskTranslationSession(generation: Int) {
+        guard generation == taskSessionGeneration else { return }
+        taskTranslationSession = nil
+        taskTranslationSourceCode = ""
+    }
+
+    /// 翻译自检：翻一句固定英文，成功显示译文和耗时，
+    /// 失败显示确切原因。启动和开始共享时自动跑，
+    /// 不占用主播单飞队列（独立一句，翻完即走）。
+    func runTranslationSelfTest() {
+        guard !selfTestRunning else { return }
+        selfTestRunning = true
+        translationSelfTestText = "翻译自检：正在翻测试句…"
+        let started = Date()
+        // 自检源语言与实际翻译一致：锁定/手动用什么语言，
+        // 自检就用什么语言翻测试句，文案写明实际源语言；
+        // 与锁定不一致不算成功（旧版固定英文自检，锁定英文
+        // 却在用马来文翻时自检照样绿，掩盖了不一致）。
+        let testLanguage = effectiveTranslationLanguage
+        let testCode = testLanguage.translationCode
+        let testText = testCode == "en"
+            ? "Hello, thank you so much" : "Hello"
+        let session = taskTranslationSourceCode == testCode
+            ? taskTranslationSession : nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var rerunning = false
+            defer { if !rerunning { self.selfTestRunning = false } }
+            do {
+                let translated: String
+                if let session {
+                    translated = try await Self.translateOnce(
+                        testText, session: session, timeout: 6)
+                } else {
+                    translated = try await Self.translateOnce(
+                        testText, sourceCode: testCode, timeout: 6)
+                }
+                let elapsed = Date().timeIntervalSince(started)
+                // 自检期间锁定语言变了：这次结果作废重跑，
+                // 不拿旧语言的成功冒充当前语言正常。
+                guard self.effectiveTranslationLanguage.id
+                        == testLanguage.id else {
+                    rerunning = true
+                    self.selfTestRunning = false
+                    self.runTranslationSelfTest()
+                    return
+                }
+                self.translationSelfTestText =
+                    "翻译自检成功（\(testLanguage.displayName)→中文）：Hello → \(translated)（\(String(format: "%.1f", elapsed)) 秒）"
+            } catch {
+                self.translationSelfTestText =
+                    "翻译自检失败（\(testLanguage.displayName)→中文）：\(Self.translationErrorText(error))"
+            }
+        }
+    }
+
     // MARK: - 模式切换
 
     /// 开/关自动识别。界面默认开；手动选语言时关。
@@ -605,15 +703,15 @@ final class TranscriptionEngine: ObservableObject {
             return
         }
         isAutoMode = auto
+        lockedLanguage = nil
+        provisionalLanguage = nil
         if auto {
-            lockedLanguage = nil
             probeTier = 0
             detectedLanguageText = "自动识别中…"
         } else {
-            lockedLanguage = nil
-            activeLanguage = sourceLanguage
             detectedLanguageText = "手动：\(sourceLanguage.displayName)→中文"
         }
+        refreshActiveLanguage()
         if isRunning { restartRecognition() }
     }
 
@@ -719,6 +817,7 @@ final class TranscriptionEngine: ObservableObject {
         refreshBroadcastState()
         guard !isRunning else { return }
         isRunning = true
+        runTranslationSelfTest()
         lastFullRecognizedText = ""
         consumedSentencePrefix = ""
         silenceClearedText = ""
@@ -996,6 +1095,8 @@ final class TranscriptionEngine: ObservableObject {
                 ring?.skipToLatest()
                 if isAutoMode {
                     lockedLanguage = nil
+                    provisionalLanguage = nil
+                    refreshActiveLanguage()
                     probeTier = 0
                     detectedLanguageText = "自动识别中…"
                     if isRunning { restartRecognition() }
@@ -1145,9 +1246,9 @@ final class TranscriptionEngine: ObservableObject {
             detectedLanguageText = "自动识别中…"
             recognitionStateText = "自动探测中（\(languages.map(\.displayName).joined(separator: "/"))）"
         } else {
-            let language = isAutoMode ? (lockedLanguage ?? sourceLanguage) : sourceLanguage
+            let language = effectiveTranslationLanguage
             languages = [language]
-            activeLanguage = language
+            refreshActiveLanguage()
             recognitionStateText = useOnDeviceRecognition
                 ? "识别中（本机 \(language.id)）"
                 : "识别中（系统自动选 \(language.id)）"
@@ -1375,7 +1476,12 @@ final class TranscriptionEngine: ObservableObject {
         if isProbing {
             // 探测期间不干等锁定：最领先那路的半句立刻上字幕翻译。
             if let leader = lanes.max(by: { $0.score < $1.score }), leader === lane {
-                activeLanguage = lane.language
+                // 暂定语言只记 provisional：已锁定时绝不覆盖锁定语言
+                // （探测期 lockedLanguage 本为 nil，这里再加一道保险）。
+                if lockedLanguage == nil {
+                    provisionalLanguage = lane.language
+                    refreshActiveLanguage()
+                }
                 detectedLanguageText = "自动识别中…（暂定\(lane.language.displayName)）"
                 handleRecognized(text, isFinal: false, language: lane.language,
                                  recordHistory: false)
@@ -1446,10 +1552,11 @@ final class TranscriptionEngine: ObservableObject {
 
     private func lockLanguage(_ language: SourceLanguage, provisionalText: String) {
         lockedLanguage = language
+        provisionalLanguage = nil
         lockedAt = Date()
         lastRecognizedAt = Date()
         lowConfidenceFinals = 0
-        activeLanguage = language
+        refreshActiveLanguage()
         detectedLanguageText = "已锁定：\(language.displayName)→中文"
         recognitionStateText = "识别中（已锁定\(language.displayName) \(language.id)）"
         // 锁定瞬间把已识别的半句立刻翻出来，不等下一句。
@@ -1475,6 +1582,8 @@ final class TranscriptionEngine: ObservableObject {
             && now.timeIntervalSince(lockedAt) > 30
         guard silentTooLong || lowConfidence else { return }
         lockedLanguage = nil
+        provisionalLanguage = nil
+        refreshActiveLanguage()
         probeTier = 0
         lowConfidenceFinals = 0
         detectedLanguageText = "自动识别中…"
@@ -1617,6 +1726,7 @@ final class TranscriptionEngine: ObservableObject {
             translateInFlightSource = nil
             queuedTranslate = nil
             lastTranslationError = "翻译失败：在途卡死已强清（\(inFlight.prefix(20))…）"
+            translationDiagnosticText = lastTranslationError
             if isRunning, speechTranslationEnabled, !originalText.isEmpty {
                 requestTranslation(originalText, isFinal: false,
                                    language: displayedLanguage,
@@ -1828,6 +1938,10 @@ final class TranscriptionEngine: ObservableObject {
             lastTextChangeAt = Date()
             silenceClearedText = ""
         }
+        // 锁定后源语言以锁定为准：旧通道/暂定路的晚到回调
+        // 不许把送翻语言带偏（锁定英文却用马来文翻的根源之一）。
+        let language = isAutoMode && lockedLanguage != nil
+            ? effectiveTranslationLanguage : language
         let sentence = currentSentence(from: text, language: language)
         guard !sentence.isEmpty else { return }
         // 换新句绝不先清旧中文：旧译文留到新译文到达再直接替换。
@@ -1898,12 +2012,17 @@ final class TranscriptionEngine: ObservableObject {
         recordHistory: Bool
     ) {
         guard speechTranslationEnabled else { return }
+        // 入口再统一一次：排队/看门狗带进来的旧语言一律纠正为
+        // 当前生效语言（锁定优先），送翻、缓存、诊断同源。
+        let language = effectiveTranslationLanguage
         let cacheKey = "\(language.translationCode)|\(text)"
         if let cached = translationCache[cacheKey] {
             if text == originalText || originalText.hasPrefix(text) {
                 showTranslation(source: text, translated: cached, isFinal: isFinal)
                 lastTranslatedSource = text
                 lastTranslationError = ""
+                translationDiagnosticText =
+                    "主播翻译正常（\(language.displayName)→中文）"
                 if isFinal, recordHistory {
                     appendHistory(original: text, translated: cached)
                 }
@@ -1929,6 +2048,8 @@ final class TranscriptionEngine: ObservableObject {
     ) {
         translateInFlightSource = text
         translateInFlightSince = Date()
+        translationDiagnosticText =
+            "主播翻译中…（\(language.displayName)→中文）"
         lastTranslateAttemptAt = Date()
         lastTranslatedSource = text
         translationGeneration += 1
@@ -1937,6 +2058,7 @@ final class TranscriptionEngine: ObservableObject {
             guard let self else { return }
             var lastError: Error?
             var gaveUpForNewer = false
+            _ = gaveUpForNewer
             // 三级兜底（真机：识别出英文/法文原文、中文完全空白，
             // 评论却偶尔能译——指定源语言那条路失败了）：
             // 1. 锁定/暂定语言；2. 系统自动检测原文语言
@@ -1953,10 +2075,22 @@ final class TranscriptionEngine: ObservableObject {
             if !codes.contains("en") { codes.append("en") }
             for (index, code) in codes.enumerated() {
                 do {
-                    let translated = try await Self.translateOnce(
-                        text, sourceCode: code,
-                        timeout: index == 0
-                            ? self.translateTimeoutSeconds : 4)
+                    // 优先用界面 .translationTask 的系统会话
+                    // （语言包已 prepare），没有/语言对不上才
+                    // 新建 installedSource 会话兜底。
+                    let translated: String
+                    if code == self.taskTranslationSourceCode,
+                       let session = self.taskTranslationSession {
+                        translated = try await Self.translateOnce(
+                            text, session: session,
+                            timeout: index == 0
+                                ? self.translateTimeoutSeconds : 4)
+                    } else {
+                        translated = try await Self.translateOnce(
+                            text, sourceCode: code,
+                            timeout: index == 0
+                                ? self.translateTimeoutSeconds : 4)
+                    }
                     guard generation == self.translationGeneration else { return }
                     self.finishTranslation(
                         text: text, translated: translated, error: nil,
@@ -1977,7 +2111,10 @@ final class TranscriptionEngine: ObservableObject {
                 text: text, translated: nil, error: lastError,
                 language: language, isFinal: isFinal,
                 recordHistory: recordHistory,
-                countFailure: !gaveUpForNewer)
+                // 让位给新句也算失败证据：旧版不计数，
+                // 连续说话时每轮超时都被新句让位吞掉，
+                // 连败永远不累积、重试小字永远不出现（真机空白无提示）。
+                countFailure: true)
         }
     }
 
@@ -2051,7 +2188,7 @@ final class TranscriptionEngine: ObservableObject {
             translationDiagnosticText = lastTranslationError
             languagePackText = reason
             // 中文还空着且连败：小字提示原因，不无限空白无声。
-            if translatedText.isEmpty, consecutiveTranslationFailures >= 2 {
+            if translatedText.isEmpty, consecutiveTranslationFailures >= 1 {
                 translationHintText = "翻译重试中：\(reason.replacingOccurrences(of: "翻译失败：", with: ""))"
             }
             // 连败 3 次：锁定语言/语言包大概率错了，解锁重探自愈，
@@ -2061,6 +2198,8 @@ final class TranscriptionEngine: ObservableObject {
                 lastLanguageResetAt = Date()
                 consecutiveTranslationFailures = 0
                 lockedLanguage = nil
+                provisionalLanguage = nil
+                refreshActiveLanguage()
                 probeTier = 0
                 lowConfidenceFinals = 0
                 detectedLanguageText = "自动识别中…"
@@ -2102,6 +2241,14 @@ final class TranscriptionEngine: ObservableObject {
             installedSource: Locale.Language(identifier: sourceCode),
             target: Locale.Language(identifier: "zh-Hans")
         )
+        return try await translateOnce(text, session: session,
+                                       timeout: timeout)
+    }
+
+    private nonisolated static func translateOnce(
+        _ text: String, session: TranslationSession,
+        timeout: TimeInterval
+    ) async throws -> String {
         return try await withCheckedThrowingContinuation { continuation in
             let box = ResumeOnce(continuation)
             Task {

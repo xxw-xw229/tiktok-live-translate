@@ -370,12 +370,20 @@ final class ScreenTextEngine: ObservableObject {
                     for (index, line) in batch {
                         group.addTask { @MainActor [weak self] in
                             guard let self else { return (index, line) }
-                            return (index, await self.translateLine(line))
+                            return (index, await self.translateLine(line).text)
                         }
                     }
                     for await (index, translated) in group {
                         slots[index] = translated
-                        self.translationCache[Self.fingerprint(of: fresh[index])] = translated
+                        // 翻失败回退原文的不许进缓存、不许占去重名额：
+                        // 旧版把原文当译文缓存+指纹已见，这条评论
+                        // 永远不再重试，评论区长期不译（真机）。
+                        if translated != fresh[index] {
+                            self.translationCache[Self.fingerprint(of: fresh[index])] = translated
+                        } else {
+                            self.seenFingerprints.removeValue(
+                                forKey: Self.fingerprint(of: fresh[index]))
+                        }
                     }
                 }
             }
@@ -441,9 +449,9 @@ final class ScreenTextEngine: ObservableObject {
         }
     }
 
-    private func translateLine(_ line: String) async -> String {
+    private func translateLine(_ line: String) async -> (text: String, ok: Bool) {
         let code = Self.detectLanguageCode(of: line)
-        guard code != "zh" else { return line }
+        guard code != "zh" else { return (line, true) }
         // 三级兜底同主播翻译：判定语言 -> 自动检测 -> 英文。
         // 阿尔巴尼亚语等未覆盖语言判定会给出 sq 等真实码，
         // 系统支持就直译，不支持再退英文，最后显示原文不白屏。
@@ -459,14 +467,28 @@ final class ScreenTextEngine: ObservableObject {
             }
         }
         if !codes.contains("en") { codes.append("en") }
+        var lastError: Error?
         for attempt in codes {
-            if let translated = try? await Self.translateOnce(
-                line, sourceCode: attempt, timeout: 4) {
-                return translated
+            do {
+                let translated = try await Self.translateOnce(
+                    line, sourceCode: attempt, timeout: 4)
+                return (translated, true)
+            } catch {
+                lastError = error
             }
         }
-        setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
-        return line
+        // 状态如实写：超时就写超时，只有语言包真没下载/
+        // 不支持才写没就绪，不许一律甩锅语言包（真机截图
+        // 语言包已就绪、评论却写没就绪，自相矛盾）。
+        if let lastError,
+           TranslationError.notInstalled ~= lastError
+            || TranslationError.unsupportedLanguagePairing ~= lastError
+            || TranslationError.unsupportedSourceLanguage ~= lastError {
+            setStatus("屏幕文字：翻译语言包没就绪，先显示原文")
+        } else {
+            setStatus("屏幕文字：评论翻译超时，先显示原文（会自动重试）")
+        }
+        return (line, false)
     }
 
     /// 一次评论翻译：全新 session + 4 秒超时竞速（不取消 session），
