@@ -3455,7 +3455,7 @@ final class TranscriptionEngine: ObservableObject {
             .replacingOccurrences(of: "翻译失败：", with: "")
     }
 
-    private static func translationErrorText(_ error: Error?) -> String {
+    private nonisolated static func translationErrorText(_ error: Error?) -> String {
         guard let error else { return "翻译失败：未知原因" }
         if let combined = error as? CombinedTranslationError {
             return "翻译失败：\(combined.summary)"
